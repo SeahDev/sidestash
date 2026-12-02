@@ -74,15 +74,25 @@ async def start_build(bundle_id: str, inputs: dict) -> dict:
     clean_inputs = {k: str(v) for k, v in inputs.items() if str(v).strip() != ""}
     started = dt.datetime.now(dt.timezone.utc)
     async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
+        # The newest run before this one, so the fallback in _find_run can match
+        # by run ID instead of by time (the server's clock may not agree with GitHub's).
+        after_run_id = None
+        try:
+            prev = await c.get(f"{API}/repos/{fork}/actions/workflows/{wf}/runs", params={"per_page": 1})
+            if prev.status_code == 200:
+                runs = prev.json().get("workflow_runs", [])
+                after_run_id = runs[0]["id"] if runs else 0
+        except (httpx.HTTPError, ValueError, KeyError):
+            pass
         r = await c.post(f"{API}/repos/{fork}/actions/workflows/{wf}/dispatches",
-                         json={"ref": ref, "inputs": clean_inputs})
+                         json={"ref": ref, "inputs": clean_inputs, "return_run_details": True})
     if r.status_code == 422:
         raise BuildError(f"GitHub refused the inputs or branch: {r.json().get('message', r.text[:200])}")
     if r.status_code not in (200, 204):
         raise BuildError(friendly(httpx.HTTPStatusError("", request=r.request, response=r)))
 
-    # GitHub now answers a dispatch with the new run's ID. Older answers (204, no body)
-    # leave it to _find_run, which matches the run by time.
+    # With return_run_details, GitHub answers with the new run's ID (200). A 204 with
+    # no body leaves it to _find_run.
     try:
         run = r.json() if r.status_code == 200 else {}
     except ValueError:
@@ -93,7 +103,7 @@ async def start_build(bundle_id: str, inputs: dict) -> dict:
     build = {
         "id": new_id(), "bundleIdentifier": bundle_id, "fork": fork, "workflow": wf,
         "status": "queued", "conclusion": None, "run_id": run_id, "run_url": run_url,
-        "started": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "updated": now_iso(),
+        "started": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "updated": now_iso(), "after_run_id": after_run_id,
         "imported": [], "error": None, "inputs": clean_inputs,
     }
     store.data["builds"].insert(0, build)
@@ -158,9 +168,14 @@ async def _find_run(c: httpx.AsyncClient, build: dict) -> dict | None:
     r = await c.get(f"{API}/repos/{build['fork']}/actions/workflows/{build['workflow']}/runs",
                     params={"event": "workflow_dispatch", "per_page": 10})
     r.raise_for_status()
-    since = _parse(build["started"]) - dt.timedelta(seconds=15)
-    for run in sorted(r.json().get("workflow_runs", []), key=lambda x: x["created_at"]):
-        if run["id"] not in claimed and _parse(run["created_at"]) >= since:
+    after = build.get("after_run_id")
+    # Without a run ID from before the dispatch, match by time, allowing for the
+    # server's clock running a couple of minutes ahead of GitHub's.
+    since = _parse(build["started"]) - dt.timedelta(minutes=2)
+    for run in sorted(r.json().get("workflow_runs", []), key=lambda x: x["id"]):
+        if run["id"] in claimed:
+            continue
+        if run["id"] > after if after is not None else _parse(run["created_at"]) >= since:
             return run
     return None
 
