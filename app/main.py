@@ -685,6 +685,14 @@ async def rerun_build(build_id: str):
         raise HTTPException(400, str(e))
 
 
+@app.post("/api/builds/{build_id}/cancel", dependencies=[admin])
+async def cancel_build(build_id: str):
+    try:
+        return await builds.cancel_build(build_id)
+    except builds.BuildError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.post("/api/builds/{build_id}/retry", dependencies=[admin])
 def retry_watch(build_id: str):
     b = store.find_build(build_id)

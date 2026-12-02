@@ -769,6 +769,7 @@ function runsPanel(a){
     ${result?`<p style="color:var(--green);font-size:14px;margin:10px 0 0">${result}</p>`:""}
     <div class="form-actions" style="margin-top:14px">
       ${cur.run_url?`<a class="pill" href="${esc(cur.run_url)}" target="_blank" rel="noopener">Open log on GitHub</a>`:""}
+      ${ACTIVE(cur)&&cur.status!=="importing"?`<button class="pill danger" data-cancel="${cur.id}">Cancel build</button>`:""}
       ${failed?`<button class="pill filled" data-rerun="${cur.id}">Try again</button>`:""}
       ${failed&&!cur.conclusion?`<button class="pill" data-retry="${cur.id}">Check again</button>`:""}
     </div>
@@ -1221,6 +1222,12 @@ document.addEventListener("change", e => {
 /* parts that refresh while a build runs, without touching the forms */
 function wireLive(){
   $$("#runs [data-retry]").forEach(b=>b.onclick=async()=>{ try{ await api(`/api/builds/${b.dataset.retry}/retry`,{method:"POST"}); toast("Checking the run again") }catch(e){ toast(e.message,true) } refreshLive() });
+  $$("#runs [data-cancel]").forEach(b=>b.onclick=async()=>{
+    if(!confirm("Cancel this build?\n\nIts run on GitHub is cancelled too, if it has started.")) return;
+    b.disabled = true;
+    try{ await api(`/api/builds/${b.dataset.cancel}/cancel`,{method:"POST"}); toast("Build cancelled") }catch(e){ toast(e.message,true); b.disabled = false }
+    refreshLive();
+  });
   $$("#versions [data-vact]").forEach(btn=>btn.onclick=async()=>{
     const li = btn.closest("li"), vid = li.dataset.vid, v = S.versions.find(x=>x.id===vid), act = btn.dataset.vact;
     try{
@@ -1245,7 +1252,7 @@ async function refreshLive(){
   if(view==="home"){
     const done = prev.builds.filter(ACTIVE).map(b=>S.builds.find(x=>x.id===b.id)).filter(b=>b && !ACTIVE(b));
     done.forEach(b=>{ const n = S.apps[b.bundleIdentifier]?.name || "Build";
-      b.status==="done" ? toast(`${n}: published to the source`) : toast(`${n}: the build failed`, true) });
+      b.status==="done" ? toast(`${n}: published to the source`) : b.conclusion!=="cancelled" && toast(`${n}: the build failed`, true) });
     refreshHome(); return schedulePoll();
   }
   // Add app and Source are forms: never re-draw them, or what you've typed is lost.
@@ -1263,7 +1270,7 @@ async function refreshLive(){
   const runBtn = $('[data-act="build"]'); if(runBtn){ runBtn.disabled = !S.github_ready || running; runBtn.textContent = running ? "Building…" : "Start build" }
   if(wasRunning && !running){
     const b = buildsOf(a.bundleIdentifier)[0];
-    b.status==="done" ? toast("Build published to the source") : toast("The build failed. See the run for details.", true);
+    b.status==="done" ? toast("Build published to the source") : b.conclusion!=="cancelled" && toast("The build failed. See the run for details.", true);
   }
   renderPreview(a);
   wireLive();

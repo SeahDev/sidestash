@@ -81,10 +81,18 @@ async def start_build(bundle_id: str, inputs: dict) -> dict:
     if r.status_code not in (200, 204):
         raise BuildError(friendly(httpx.HTTPStatusError("", request=r.request, response=r)))
 
+    # GitHub now answers a dispatch with the new run's ID. Older answers (204, no body)
+    # leave it to _find_run, which matches the run by time.
+    try:
+        run = r.json() if r.status_code == 200 else {}
+    except ValueError:
+        run = {}
+    run_id, run_url = run.get("workflow_run_id"), run.get("html_url")
+
     cfg["inputs"] = {**cfg.get("inputs", {}), **inputs}  # remember what you last used
     build = {
         "id": new_id(), "bundleIdentifier": bundle_id, "fork": fork, "workflow": wf,
-        "status": "queued", "conclusion": None, "run_id": None, "run_url": None,
+        "status": "queued", "conclusion": None, "run_id": run_id, "run_url": run_url,
         "started": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "updated": now_iso(),
         "imported": [], "error": None, "inputs": clean_inputs,
     }
@@ -108,6 +116,30 @@ async def retry_build(build_id: str) -> dict:
     except LookupError as e:
         raise BuildError(str(e))
     return await start_build(old["bundleIdentifier"], inputs)
+
+
+async def cancel_build(build_id: str) -> dict:
+    """Stop a build that's still running: cancel its GitHub run, if it has one, and stop watching."""
+    build = store.find_build(build_id)
+    if not build:
+        raise BuildError("That build isn't in the history any more.")
+    if build["status"] in ("done", "failed"):
+        raise BuildError("That build has already finished.")
+    if build["status"] == "importing":
+        raise BuildError("The build already worked and is being published. Wait a moment.")
+    task = _tasks.pop(build_id, None)
+    if task and not task.done():
+        task.cancel()
+    if build["run_id"]:
+        async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
+            r = await c.post(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}/cancel")
+        # 409: the run has already finished (for example, cancelled on GitHub).
+        if r.status_code not in (202, 409):
+            watch(build)   # couldn't cancel it, so keep following it
+            raise BuildError("GitHub didn't cancel the run: " +
+                             friendly(httpx.HTTPStatusError("", request=r.request, response=r)))
+    _set(build, status="failed", conclusion="cancelled", error="Cancelled.")
+    return build
 
 
 def watch(build: dict):
@@ -148,6 +180,9 @@ async def _watch(build: dict):
                     if run["status"] != "completed":
                         if run["status"] != build["status"]:
                             _set(build, status=run["status"])
+                    elif run["conclusion"] == "cancelled":
+                        _set(build, status="failed", conclusion="cancelled", error="Cancelled on GitHub.")
+                        return
                     elif run["conclusion"] != "success":
                         _set(build, status="failed", conclusion=run["conclusion"],
                              error=f"Workflow finished with '{run['conclusion']}'. Open the run on GitHub for the log.")
