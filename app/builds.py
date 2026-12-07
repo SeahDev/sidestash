@@ -18,6 +18,7 @@ log = logging.getLogger("builds")
 API = "https://api.github.com"
 POLL_SECONDS = 30
 TIMEOUT = dt.timedelta(hours=3)
+MAX_MISSES = 10  # failed polls in a row (about 5 minutes) before a build is marked failed
 _tasks: dict[str, asyncio.Task] = {}
 
 
@@ -183,15 +184,28 @@ async def _find_run(c: httpx.AsyncClient, build: dict) -> dict | None:
 async def _watch(build: dict):
     try:
         async with httpx.AsyncClient(timeout=60, headers=gh_headers(), follow_redirects=True) as c:
+            misses = 0
             while _parse(build["started"]) + TIMEOUT > dt.datetime.now(dt.timezone.utc):
                 if not build["run_id"]:
                     run = await _find_run(c, build)
                     if run:
                         _set(build, run_id=run["id"], run_url=run["html_url"], status=run["status"])
                 else:
-                    r = await c.get(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}")
-                    r.raise_for_status()
-                    run = r.json()
+                    try:
+                        r = await c.get(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}")
+                        r.raise_for_status()
+                        run = r.json()
+                        misses = 0
+                    except (httpx.HTTPStatusError, httpx.TransportError) as e:
+                        # A run GitHub just created can 404 for a moment, and GitHub has
+                        # brief outages. Only a bad token, or errors that last, end the watch.
+                        code = getattr(getattr(e, "response", None), "status_code", None)
+                        misses += 1
+                        if code in (401, 403) or misses >= MAX_MISSES:
+                            raise
+                        log.warning("build %s: polling run %s failed (%s), retrying", build["id"], build["run_id"], code or e)
+                        await asyncio.sleep(POLL_SECONDS)
+                        continue
                     if run["status"] != "completed":
                         if run["status"] != build["status"]:
                             _set(build, status=run["status"])
