@@ -604,14 +604,27 @@ function refreshHome(){
   renderNav(sortedApps());
 }
 
+/* The numbers under the header; refreshLive redraws them while a build runs. */
+function appFacts(a){
+  const st = a.appstore || {}, id = a.bundleIdentifier, latest = versionsOf(id)[0], b = buildsOf(id)[0];
+  const cat = S.categories[chosenCategory(a)] || S.categories[a.category_auto] || "Other";
+  const fact = (k,v,s="") => `<div class="fact"><div class="k">${k}</div><div class="v num">${v}</div><div class="s">${s}</div></div>`;
+  return `
+    ${fact("Version", latest?esc(latest.version):"—", latest?.tweakVersion && !isOwn(a)?`${esc(a.name)} ${esc(latest.tweakVersion)}`:"")}
+    ${fact("Size", latest?fmtSize(latest.size):"—")}
+    ${fact("Category", esc(cat))}
+    ${fact("Requires", latest?.minOSVersion?`iOS ${esc(latest.minOSVersion)}`:"—", latest?.minOSVersion?"or later":"")}
+    ${isOwn(a) ? fact("Type", "Custom App", "") : fact("App Store", st.version?esc(st.version):"—", esc(a.base_app_name||st.trackName||""))}
+    ${fact("Last build", b?(b.status==="done"?"Published":b.status==="failed"?"Failed":"Running"):"—", b?fmtDay(b.started):"")}
+  `;
+}
+
 /* ---------------- app page ---------------- */
 function appView(a){
-  const st = a.appstore || {}, id = a.bundleIdentifier, latest = versionsOf(id)[0], b = buildsOf(id)[0];
+  const id = a.bundleIdentifier;
   // Your own app without a workflow is uploaded by hand: open on its versions.
   const builds = !isOwn(a) || !!a.build?.workflow;
   const tab = appTab[id] || (builds ? "build" : "versions");
-  const cat = S.categories[chosenCategory(a)] || S.categories[a.category_auto] || "Other";
-  const fact = (k,v,s="") => `<div class="fact"><div class="k">${k}</div><div class="v num">${v}</div><div class="s">${s}</div></div>`;
   return `
   <button class="back" data-view="home">Overview</button>
   <header class="product">
@@ -627,14 +640,7 @@ function appView(a){
       </div>
     </div>
   </header>
-  <div class="facts">
-    ${fact("Version", latest?esc(latest.version):"—", latest?.tweakVersion && !isOwn(a)?`${esc(a.name)} ${esc(latest.tweakVersion)}`:"")}
-    ${fact("Size", latest?fmtSize(latest.size):"—")}
-    ${fact("Category", esc(cat))}
-    ${fact("Requires", latest?.minOSVersion?`iOS ${esc(latest.minOSVersion)}`:"—", latest?.minOSVersion?"or later":"")}
-    ${isOwn(a) ? fact("Type", "Custom App", "") : fact("App Store", st.version?esc(st.version):"—", esc(a.base_app_name||st.trackName||""))}
-    ${fact("Last build", b?(b.status==="done"?"Published":b.status==="failed"?"Failed":"Running"):"—", b?fmtDay(b.started):"")}
-  </div>
+  <div class="facts">${appFacts(a)}</div>
   <div class="segmented" role="tablist">
     ${[["build","Build"],["listing","Listing"],["versions","Versions"]].map(([k,l])=>`<button role="tab" data-seg="${k}" aria-selected="${tab===k}">${l}</button>`).join("")}
   </div>
@@ -1262,6 +1268,7 @@ async function refreshLive(){
   if(!a) return render();
   renderNav(sortedApps());
   $("#runs").innerHTML = runsPanel(a);
+  const facts = $(".facts"); if(facts) facts.innerHTML = appFacts(a);
   const editing = $("#versions textarea");
   if(!editing) $("#versions").innerHTML = versionsList(a);
   // re-enable the Start button once the build is over, keeping typed inputs
