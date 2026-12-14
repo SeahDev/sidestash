@@ -1,6 +1,8 @@
 """Build the public AltStore source JSON."""
 import os
 import re
+import uuid
+from urllib.parse import quote
 
 from .news import for_source as news_for_source
 
@@ -87,18 +89,22 @@ def default_description(app: dict, latest: dict) -> str:
     return "\n\n".join(lines)
 
 
-def build_source(data: dict, base_url: str) -> dict:
-    base = PUBLIC_URL or base_url.rstrip("/")
-    src = data["source"]
-    apps_out = []
-    apps = sorted(data["apps"].values(), key=lambda a: a.get("order", 0))
-    for app in apps:
+def published_apps(data: dict):
+    """(app, published versions newest first) for each app that has any, in display order."""
+    for app in sorted(data["apps"].values(), key=lambda a: a.get("order", 0)):
         versions = sorted(
             (v for v in data["versions"] if v["bundleIdentifier"] == app["bundleIdentifier"] and v.get("published")),
             key=version_key, reverse=True,
         )
-        if not versions:
-            continue
+        if versions:
+            yield app, versions
+
+
+def build_source(data: dict, base_url: str) -> dict:
+    base = PUBLIC_URL or base_url.rstrip("/")
+    src = data["source"]
+    apps_out = []
+    for app, versions in published_apps(data):
         latest = versions[0]
         store_info = app.get("appstore") or {}
         icon = app_icon(app)
@@ -165,4 +171,34 @@ def build_source(data: dict, base_url: str) -> dict:
                          if data["apps"][a["bundleIdentifier"]].get("featured", True)],
         "apps": apps_out,
         "news": news_for_source(data, base),
+    }
+
+
+def build_playcover(data: dict, base_url: str, country: str = "us") -> dict:
+    """Newest published version of each app, in the shape PlayCover's store reads."""
+    base = PUBLIC_URL or base_url.rstrip("/")
+    src = data["source"]
+    out, seen = [], set()
+    for app, versions in published_apps(data):
+        bundle = app["bundleIdentifier"]
+        if bundle in seen:
+            continue
+        seen.add(bundle)
+        latest = versions[0]
+        # Only apps really on the App Store get a lookup: an empty result crashes the store view.
+        listed = app.get("kind") != "own" and app.get("appstore")
+        entry = {
+            "bundleID": bundle,
+            "name": app["name"],
+            "version": latest["version"],
+            "itunesLookup": f"https://itunes.apple.com/lookup?bundleId={quote(bundle)}&country={country}" if listed else "",
+            "link": f"{base}/ipa/{latest['file']}",
+        }
+        if latest.get("sha256"):
+            entry["checksum"] = latest["sha256"].lower()
+        out.append(entry)
+    return {
+        "name": src.get("name", "Apps"),
+        "id": str(uuid.uuid5(uuid.NAMESPACE_URL, src.get("identifier", "com.example.apps"))),
+        "data": out,
     }

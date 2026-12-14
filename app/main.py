@@ -22,7 +22,7 @@ from .enrich import compose_notes
 from . import ingest as ingest_mod
 from .ingest import enrich_version, ingest, refresh_appstore, slug
 from .ipa import IPAError, inspect_ipa
-from .source import CATEGORIES, app_category, build_source, category_id
+from .source import CATEGORIES, app_category, build_playcover, build_source, category_id
 from .store import DATA_DIR, ICON_DIR, IPA_DIR, TMP_DIR, new_id, now_iso, store
 
 logging.basicConfig(level=logging.INFO)
@@ -170,10 +170,10 @@ async def save_upload(upload: UploadFile) -> Path:
 FOREVER = {"Cache-Control": "public, max-age=31536000, immutable"}
 
 
-def source_response(request: Request, extra: dict | None = None) -> Response:
+def source_response(request: Request, extra: dict | None = None, build=None) -> Response:
     """The source JSON with an ETag, so store apps refreshing an unchanged source
     get a tiny 304 instead of the whole file."""
-    body = json.dumps(build_source(store.snapshot(), base_url(request)), separators=(",", ":")).encode()
+    body = json.dumps((build or build_source)(store.snapshot(), base_url(request)), separators=(",", ":")).encode()
     etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
     headers = {"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*", "ETag": etag, **(extra or {})}
     if etag in [t.strip().removeprefix("W/") for t in request.headers.get("if-none-match", "").split(",")]:
@@ -185,6 +185,11 @@ def source_response(request: Request, extra: dict | None = None) -> Response:
 @app.get("/apps.json")
 def source(request: Request):
     return source_response(request)
+
+
+@app.get("/playcover.json", include_in_schema=False)
+def playcover(request: Request):
+    return source_response(request, build=build_playcover)
 
 
 @app.get("/")
