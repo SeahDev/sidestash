@@ -121,6 +121,7 @@ main{min-width:0;padding:34px clamp(20px,4vw,52px) 80px;max-width:1080px}
 .lockup{border-bottom:1px solid var(--sep-soft)}
 .lockup:last-child{border-bottom:0}
 .lockup-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:14px 0}
+.lockup-row:has(.lockup-lines .form-actions){align-items:start}
 .lockup-name{font-size:17px;font-weight:600;color:var(--text);letter-spacing:-.02em;background:none;border:0;padding:0;cursor:pointer;text-align:left}
 .lockup-name:hover{text-decoration:underline}
 .lockup-sub{font-size:13px;color:var(--text-2);margin-top:1px}
@@ -179,12 +180,18 @@ main{min-width:0;padding:34px clamp(20px,4vw,52px) 80px;max-width:1080px}
 .callout.bad{color:var(--red)}
 .empty{color:var(--text-2);margin:0;padding:18px 0}
 .err{color:var(--red);font-size:13px}
-.appstore{flex-basis:100%;min-width:0}
-.appstore:empty{display:none}
-.appstore .callout{margin:0;display:flex;flex-direction:column;gap:10px;align-items:flex-start;overflow-wrap:anywhere}
-.appstore .field{align-self:stretch}
-.appstore .callout > span:empty{display:none}
-.appstore .form-actions{margin:0;align-self:stretch}
+.appfield{display:flex;flex-direction:column;gap:10px}
+.appfield select{width:100%}
+.appfield .form-actions{margin:0;align-items:center}
+.more{margin-top:16px}
+.more summary{cursor:pointer;font-size:14px;font-weight:500;color:var(--accent);min-height:32px;display:flex;align-items:center;gap:6px;list-style:none}
+.more summary::-webkit-details-marker{display:none}
+.more summary .chevron{width:11px;height:11px;transform:rotate(-90deg);transition:transform .2s}
+.more[open] summary .chevron{transform:none}
+.more .grid{margin-top:8px}
+.lockup-lines .steps{margin-top:2px}
+.lockup-lines .steps li{padding:6px 0;font-size:14px;border:0}
+.lockup-lines .form-actions{margin:6px 0 0}
 .progress{height:4px;border-radius:2px;background:var(--fill);overflow:hidden;margin-top:8px;display:none;flex-basis:100%}
 .progress i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
 .runform{background:var(--bg-2);border-radius:18px;padding:18px;margin:0 0 16px}
@@ -541,13 +548,41 @@ const isOwn = a => a?.kind === "own";   // an app you made, not a modified App S
 // An app builds from its own repo and branch if set, else the defaults under Source → Builds.
 const buildRepo = b => (b && b.fork_repo) || S.build_defaults?.repo || "";
 const buildRef = b => (b && b.ref) || S.build_defaults?.ref || "main";
-function cardStatus(a){
-  const b = buildsOf(a.bundleIdentifier)[0];
-  const log = b?.run_url ? ` · <a href="${esc(b.run_url)}" target="_blank" rel="noopener">Log</a>` : "";
-  if(b && ACTIVE(b)) return `<span class="status busy">${esc(STEPS[Math.min(stepIndex(b),3)])}${log}</span>`;
-  if(b?.status==="failed") return `<span class="status bad">Build failed${log} · <button class="linkish" data-rerun="${b.id}">Try again</button></span>`;
-  if(b?.status==="done") return `<span class="status ok">Published ${fmtDay(b.updated||b.started)}${log}</span>`;
-  return "";
+/* A build in progress, step by step. An app from the App Store adds a step or two at the start. */
+const fromStore = b => Object.values(b.inputs||{}).some(v=>String(v).startsWith("appstore:"));
+function buildSteps(b){
+  const a = S.apps[b.bundleIdentifier] || {}, store = fromStore(b), failed = b.status==="failed";
+  const names = [...(b.waited ? ["Unlock the App Store vault"] : []),
+    ...(store ? [`Get ${baseName(a)}${b.got?" "+b.got:""}`] : []), "Build on GitHub", "Publish to the source"];
+  const build = names.length - 2;
+  const at = b.status==="done" ? names.length : b.pending ? (b.waited && b.status!=="locked" ? 1 : 0) : b.status==="importing" || (failed && b.conclusion==="success") ? build+1 : build;
+  return {names, at, failed};
+}
+function stepsList(b){
+  const {names, at, failed} = buildSteps(b);
+  return `<ol class="steps">${names.map((s,i)=>`<li class="${i<at?"done":i>at?"":failed?"fail":"now"}"><span class="mark"></span><span>${esc(s)}</span></li>`).join("")}</ol>`;
+}
+function buildButtons(b){
+  const failed = b.status==="failed", add = b.error_code==="not_owned";
+  return [
+    b.status==="locked" ? `<a class="pill filled" href="/unlock" data-keep>Unlock</a>` : "",
+    failed ? `<button class="pill filled" data-rerun="${b.id}" ${add?"data-acquire":""}>${add?"Add it if it's free, and try again":"Try again"}</button>` : "",
+    failed && !b.pending && (!b.conclusion||b.conclusion==="success") ? `<button class="pill" data-retry="${b.id}">Check again</button>` : "",
+    b.run_url ? `<a class="pill" href="${esc(b.run_url)}" target="_blank" rel="noopener">Open log on GitHub</a>` : "",
+    ACTIVE(b) && !["importing","starting"].includes(b.status) ? `<button class="pill danger" data-cancel="${b.id}">Cancel</button>` : "",
+  ].join("");
+}
+/* what a card says under the app's name. The steps show once: under Updates if the app is there. */
+function cardLines(a, kind){
+  const b = buildsOf(a.bundleIdentifier)[0], why = updateReasons(a);
+  const steps = b && ACTIVE(b) && (kind==="update" || !why.length);
+  if(steps) return `${stepsList(b)}<div class="form-actions">${buildButtons(b)}</div>`;
+  if(b?.status==="failed" && b.conclusion!=="cancelled" && (kind==="update" || !why.length)) return `${kind==="update"?why.join(""):""}<span class="status bad">${esc(b.error||"The build failed.")}</span><div class="form-actions">${buildButtons(b)}</div>`;
+  if(kind==="update") return why.join("");
+  if(!b) return "";
+  const log = b.run_url ? ` · <a href="${esc(b.run_url)}" target="_blank" rel="noopener">Log</a>` : "";
+  if(ACTIVE(b)) return `<span class="status busy">Updating</span>`;
+  return b.status==="done" ? `<span class="status ok">Published ${fmtDay(b.updated||b.started)}${log}</span>` : "";
 }
 const CHEVRON = '<svg class="chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 function lockup(a, kind){
@@ -557,26 +592,35 @@ function lockup(a, kind){
   const sub = !v ? "Nothing published yet" : isOwn(a) ? `Version ${esc(v.version)}`
     : [v.tweakVersion ? `${esc(a.name)} ${esc(v.tweakVersion)}` : "", `${esc(a.base_app_name||"Version")} ${esc(v.version)}`].filter(Boolean).join(" · ");
   const f = a.upstream?.fork;
-  const lines = kind==="update" ? updateReasons(a) : [cardStatus(a)].filter(Boolean);
-  const hasUrl = /data-upfor/.test(inputsMarkup(a));
+  const form = open ? inputsMarkup(a, kind) : "";
   const buttons = [
     kind==="update" && f?.behind && S.github_ready ? `<button class="pill" data-sync="${esc(id)}">Sync fork</button>` : "",
-    ready ? `<button class="pill" data-toggle-run="${esc(key)}" aria-expanded="${open}" ${running?"disabled":""}>${running?"Building":`${kind==="update"?"Update":"Build"}${CHEVRON}`}</button>`
+    ready ? (running ? "" : `<button class="pill" data-toggle-run="${esc(key)}" aria-expanded="${open}">${kind==="update"?"Update":"Build"}${CHEVRON}</button>`)
           : kind==="app" && !isOwn(a) ? `<button class="pill" data-view="app:${esc(id)}">Set up</button>` : "",
   ].join("");
   return `<li class="lockup" data-card="${esc(id)}">
     <div class="lockup-row">${iconImg(iconFor(a),a.name,"icon m")}
       <div style="min-width:0"><button class="lockup-name" data-view="app:${esc(id)}">${esc(a.name)}</button>
         <div class="lockup-sub num">${sub}</div>
-        ${lines.length?`<div class="lockup-lines" ${kind==="app"?`data-status="${esc(id)}"`:""}>${lines.join("")}</div>`:kind==="app"?`<div class="lockup-lines" data-status="${esc(id)}"></div>`:""}</div>
+        <div class="lockup-lines" data-status="${esc(id)}" data-kind="${kind}">${cardLines(a, kind)}</div></div>
       <div class="lockup-actions">${buttons}</div></div>
     ${open ? `<div class="runform" data-runform="${esc(id)}">
-        <p class="meta">${esc(buildRepo(b))} · ${esc(buildRef(b))} · ${esc(b.workflow)}</p>
-        ${inputsMarkup(a, kind)}
-        ${hasUrl && !S.public_reachable ? `<p class="callout">Uploads give GitHub a link on ${esc(S.public_url)}, which it can't reach. Set PUBLIC_URL to your public address, or paste a link from elsewhere.</p>` : ""}
-        <div class="form-actions"><button class="pill filled large" data-run="${esc(id)}" ${!S.github_ready||running?"disabled":""}>Start build</button></div>
+        ${form}
+        ${/data-appfield/.test(form) && !S.public_reachable ? `<p class="callout">GitHub downloads the app from ${esc(S.public_url)}, and it can't reach that. Set PUBLIC_URL to your public address, or paste a link from elsewhere.</p>` : ""}
+        <div class="form-actions"><button class="pill filled large" data-run="${esc(id)}" ${!S.github_ready||running?"disabled":""}>${kind==="update"?"Update":"Start build"}</button></div>
       </div>` : ""}
   </li>`;
+}
+/* redraw, keeping what's typed in the open forms */
+function renderKeeping(){
+  const forms = () => $$("[data-runform]").map(f=>[$("[data-kind]", f.closest(".lockup")).dataset.kind + f.dataset.runform, f]);
+  const fields = f => $$("[data-in], details", f).filter(el=>!el.closest("[data-appfield]"));   // picks has those
+  const kept = new Map(forms().map(([k,f])=>[k, fields(f).map(el=>[el.value, el.checked, el.open, el===document.activeElement])]));
+  render();
+  forms().forEach(([k,f])=>{ const old = kept.get(k), now = fields(f); if(old?.length!==now.length) return;
+    now.forEach((el,n)=>{ const [value, checked, open, focused] = old[n];
+      if(el.tagName==="DETAILS") el.open = open; else { el.value = value; el.checked = checked }
+      if(focused) el.focus() }) });
 }
 function wireHome(){
   $$("[data-toggle-run]").forEach(btn=>btn.onclick=()=>{
@@ -591,8 +635,8 @@ function wireHome(){
       const {build, inputs} = actionsBody(id, root);
       await api(`/api/apps/${id}`, {method:"PUT", body: JSON.stringify({build})});
       await api(`/api/apps/${id}/build`, {method:"POST", body: JSON.stringify({inputs})});
-      toast(`${S.apps[id].name}: build started`);
       openRuns.delete("app:"+id); openRuns.delete("update:"+id);
+      forgetPicks(id);
     }catch(e){ toast(e.message,true); btn.disabled = false; return }
     load();
   });
@@ -602,8 +646,11 @@ function wireHome(){
 }
 /* status lines refresh while builds run, without touching open forms */
 function refreshHome(){
+  $$("[data-status]").forEach(el=>{
+    const a = S.apps[el.dataset.status], html = a ? cardLines(a, el.dataset.kind) : "";
+    if(el.shown!==html){ el.innerHTML = html; el.shown = html }   // only on a change, so focus stays put
+  });
   Object.values(S.apps).forEach(a=>{
-    const el = $(`[data-status="${CSS.escape(a.bundleIdentifier)}"]`); if(el) el.innerHTML = cardStatus(a);
     const running = buildsOf(a.bundleIdentifier).some(ACTIVE);
     $$(`[data-run="${CSS.escape(a.bundleIdentifier)}"]`).forEach(btn=>{ btn.disabled = !S.github_ready || running });
   });
@@ -684,23 +731,131 @@ function inputsMarkup(a, kind){
   const inputs = Object.entries(b.inputs||{});
   const isBool = v => v==="true" || v==="false";
   if(!inputs.length) return `<p class="empty" style="padding:4px 0">${buildRepo(b)&&b.workflow ? (wfErrors[a.bundleIdentifier] ? `<span class="err">${esc(wfErrors[a.bundleIdentifier])}</span>` : "Reading the workflow's inputs…") : buildRepo(b) ? "Fill in the workflow file, then save. Its inputs appear here." : "Set a build repo under Source → Builds (or below), and the workflow file. Its inputs appear here."}</p>`;
+  const apps = appInputs(inputs.map(([name])=>({name})));
   return `<div class="grid">${inputs.map(([k,v])=> isBool(v)
     ? `<label class="field">${esc(k)}<select data-in="${esc(k)}"><option ${v==="true"?"selected":""}>true</option><option ${v==="false"?"selected":""}>false</option></select></label>`
-    : /url/i.test(k) ? urlField(a, k, esc(k), v, "Paste a link or upload the decrypted .ipa")
+    : apps.includes(k) ? appField(a, {name:k}, esc(k), v, k===apps[0], kind)
     : `<label class="field">${esc(k)}<input data-in="${esc(k)}" value="${esc(v)}" spellcheck="false" autocapitalize="off" placeholder="Blank uses the workflow default"></label>`).join("")}</div>`;
 }
-/* a link field with an Upload button: the server stores the file and fills in a private link.
-   With the App Store container set up, there's a button to fetch the app too. */
-function urlField(a, name, labelHtml, value, placeholder){
-  const key = a.bundleIdentifier+"|"+name, p = pickers[key];
-  // a link fetched while this field was off screen, or since redrawn, goes back in
-  if(p?.filled && (S.uploads||[]).some(u=>u.url===p.filled)) value = p.filled;
-  return `<div class="field wide urlfield"><label class="field">${labelHtml}
-      <input data-in="${esc(name)}" value="${esc(value)}" spellcheck="false" autocapitalize="off" autocorrect="off" inputmode="url" placeholder="${esc(placeholder)}"></label>
-    <label class="pill upbtn">Upload .ipa<input type="file" accept=".ipa" hidden data-upfor="${esc(name)}"></label>
-    ${S.appstore_ready?`<button type="button" class="pill" data-as="toggle" data-key="${esc(key)}" aria-expanded="${!!p?.open}">Get from App Store</button>`:""}
-    <div class="progress"><i></i></div>
-    ${S.appstore_ready?`<div class="appstore" data-picker="${esc(key)}"></div>`:""}</div>`;
+
+/* ---------------- the app a build starts from ---------------- */
+/* A field that takes an .ipa. Its value is a link, or "appstore:latest" / "appstore:<id>:<version>",
+   which the server swaps for a link once it has that app (see builds.py).
+   What's picked is kept here, so redrawing the page doesn't lose it. */
+const picks = {};
+const LATEST = "appstore:latest";
+const isPinned = v => /^appstore:\d/.test(v);
+const baseName = a => a.base_app_name || a.appstore?.trackName || "the app";
+function appInputs(list){   // which inputs want an .ipa, going by their name and description
+  const text = i => `${i.name} ${i.description||""}`;
+  const links = list.filter(i=>/url|link/i.test(i.name) || /\b(url|link)\b/i.test(i.description||""));
+  const ipa = links.filter(i=>/(^|[^a-z])ipa([^a-z]|$)|ipa_?url|decrypted/i.test(text(i)));
+  return (ipa.length ? ipa : links.length===1 ? links : []).map(i=>i.name);
+}
+const deadUpload = v => /\/base\/[\w-]{20,}\//.test(v) && v.startsWith(S.public_url) && !(S.uploads||[]).some(u=>u.url===v);
+function appField(a, i, label, saved, main, kind){
+  const key = [a.bundleIdentifier, i.name, kind||""].join("|"), store = S.appstore_ready && !isOwn(a);
+  let p = picks[key];
+  if(!p || deadUpload(p.value)){
+    let value = deadUpload(saved||"") ? "" : saved || "";
+    if(!store && value.startsWith("appstore:")) value = "";
+    if(store && main && (!value || (kind==="update" && isPinned(value)))) value = LATEST;   // an update is for the new version
+    p = picks[key] = {value, mode: value.startsWith("appstore:") ? value : value || !store || main ? "own" : ""};
+  }
+  Object.assign(p, {appId: a.bundleIdentifier, name: i.name, label, store, main, version: a.appstore?.version, hint: i.default ? "Default: "+i.default : ""});
+  return `<div class="field wide appfield" data-appfield="${esc(key)}">${appFieldInner(key)}</div>`;
+}
+function appFieldInner(key){
+  const p = picks[key], opt = (v,t) => `<option value="${esc(v)}" ${p.mode===v?"selected":""}>${esc(t)}</option>`;
+  const value = `data-in="${esc(p.name)}" value="${esc(p.value)}"`;
+  const own = `<div class="urlfield"><label class="field">${p.store?"Link":p.label}
+      <input ${value} spellcheck="false" autocapitalize="off" autocorrect="off" inputmode="url" placeholder="${esc(p.hint || "Paste a link or upload the .ipa")}"></label>
+    <label class="pill upbtn">Upload .ipa<input type="file" accept=".ipa" hidden data-upfor="${esc(key)}"></label>
+    <div class="progress"><i></i></div></div>`;
+  if(!p.store) return own;
+  return `<label class="field">${p.label}<select data-pick="${esc(key)}">
+      ${p.main ? "" : opt("", "None")}
+      ${opt(LATEST, `Latest from the App Store${p.version?` (${p.version})`:""}`)}
+      ${isPinned(p.value) ? opt(p.value, `App Store version ${p.value.split(":")[2] || p.value.split(":")[1]}`) : ""}
+      ${opt("choose", "Another App Store version…")}
+      ${opt("own", "My own .ipa or link")}</select></label>
+    ${p.mode==="own" ? own : `<input type="hidden" ${value}>`}
+    ${p.mode==="choose" ? `<div class="appfield" data-versions>
+      <label class="field">Version<select data-version="${esc(key)}"><option value="">Choose one</option></select></label>
+      <span class="hint" style="margin:0" role="status" data-note></span>
+      <div class="form-actions"><a class="pill filled" href="/unlock" data-keep hidden>Unlock</a>
+        <button type="button" class="pill" data-older="${esc(key)}" hidden></button></div></div>` : ""}`;
+}
+function redrawField(key, focus){
+  $$(`[data-appfield="${CSS.escape(key)}"]`).forEach(el=>{ el.innerHTML = appFieldInner(key); if(focus) $(focus, el)?.focus() });
+  if(picks[key].mode==="choose") drawVersions(key);
+}
+function forgetPicks(appId){ Object.keys(picks).filter(k=>picks[k].appId===appId).forEach(k=>{ clearTimeout(picks[k].list?.timer); delete picks[k] }) }
+/* fills in the version list as names arrive, without closing an open menu */
+function drawVersions(key){
+  const p = picks[key], l = p?.list; if(!l) return;
+  $$(`[data-appfield="${CSS.escape(key)}"] [data-versions]`).forEach(el=>{
+    const select = $("[data-version]", el), have = new Set([...select.options].map(o=>o.value));
+    [...l.pages.values()].flat().forEach((v,n)=>{
+      const value = `appstore:${v.id}:${v.version.replace(/[^\w.() -]/g,"")}`;
+      if(!have.has(value)) select.add(new Option([v.version, fmtDay(v.date)].filter(Boolean).join(" · "), value), select.options[n+1] || null);
+    });
+    $("[data-note]", el).textContent = l.locked ? "Unlock the App Store vault to see older versions." : l.error || (l.loading ? "Loading versions…" : "");
+    $("[data-keep]", el).hidden = !l.locked;
+    select.closest("label").hidden = l.locked;
+    const older = $("[data-older]", el);
+    older.hidden = l.loading || l.locked || !(l.error || l.next);
+    older.textContent = l.error ? "Try again" : "Show older";
+  });
+}
+async function loadVersions(key){
+  const p = picks[key], l = p.list ||= {pages:new Map(), before:"", next:null};
+  clearTimeout(l.timer);
+  Object.assign(l, {loading:true, error:"", locked:false}); drawVersions(key);
+  const before = l.before;
+  try{
+    const r = await api(`/api/appstore/versions?app_id=${encodeURIComponent(p.appId)}${before?"&before="+before:""}`);
+    l.pages.set(before, r.versions); l.loading = r.loading;
+    if(!r.loading) l.next = r.next;
+    else if(picks[key]===p && p.mode==="choose") l.timer = setTimeout(()=>loadVersions(key), 2000);
+  }catch(e){ Object.assign(l, {loading:false, locked: e.status===409, error: e.message}) }
+  if(picks[key]===p) drawVersions(key);
+}
+document.addEventListener("change", async e => {
+  const el = e.target, key = el.dataset.pick || el.dataset.version || el.dataset.upfor, p = picks[key]; if(!p) return;
+  if(el.dataset.pick){
+    p.mode = el.value; p.value = el.value.startsWith("appstore:") ? el.value : "";
+    redrawField(key, "[data-pick]");
+    if(p.mode==="choose") loadVersions(key);
+  }
+  if(el.dataset.version && el.value){ p.mode = p.value = el.value; redrawField(key, "[data-pick]") }
+  if(el.dataset.upfor){
+    const f = el.files[0]; if(!f) return;
+    const btn = el.closest(".upbtn"); btn.classList.add("disabled");
+    try{
+      const u = await uploadWithProgress("/api/uploads", f, $(".progress", el.closest(".urlfield")));
+      S.uploads = [...(S.uploads||[]), u];
+      p.mode = "own"; p.value = u.url;
+      toast(`Uploaded ${u.bundleIdentifier||f.name} ${u.version||""}`);
+    }catch(err){ toast(err.message, true) }
+    redrawField(key);
+  }
+});
+document.addEventListener("input", e => {
+  const box = e.target.closest("[data-appfield]");
+  if(box && e.target.matches("[data-in]")) picks[box.dataset.appfield].value = e.target.value.trim();
+});
+document.addEventListener("click", e => {
+  const btn = e.target.closest("[data-older]");
+  if(btn){ const l = picks[btn.dataset.older].list; if(!l.error){ l.before = l.next; l.next = null } loadVersions(btn.dataset.older) }
+  // unlocking leaves this page: come back to the same open form
+  if(e.target.closest("[data-keep]")) sessionStorage.setItem("keep", JSON.stringify({runs:[...openRuns],
+    picks: Object.entries(picks).map(([k,p])=>[k,{value:p.value, mode:p.mode}])}));
+});
+function restoreKept(){
+  const kept = JSON.parse(sessionStorage.getItem("keep") || "null"); if(!kept) return;
+  sessionStorage.removeItem("keep");
+  kept.runs.forEach(k=>openRuns.add(k)); Object.assign(picks, Object.fromEntries(kept.picks));
 }
 function actionsForm(a){
   const b = a.build || {inputs:{}};
@@ -715,7 +870,7 @@ function actionsForm(a){
     ${buildRepo(b) && a.upstream ? `<div style="margin-top:12px;font-size:13px;display:flex;flex-wrap:wrap;gap:8px;align-items:center">${forkLine(a)}</div>` : ""}
     <div class="group-sub"><h4>Inputs</h4>
       ${buildRepo(b)&&b.workflow&&S.github_ready?`<button class="text-btn small" data-act="loadWorkflow">Reload from workflow</button>`:""}</div>
-    ${inputsMarkup(a)}
+    ${inputsMarkup(a, "")}
     <div class="form-actions">
       <button class="pill filled large" data-act="build" ${!S.github_ready||running?"disabled":""}>${running?"Building…":"Start build"}</button>
       <button class="pill large" data-act="saveActions">Save without building</button>
@@ -734,17 +889,22 @@ function schemaInputs(b, a, kind){
   const s = schemaFor(b);
   if(!s.inputs.length) return `<p class="empty" style="padding:4px 0">This workflow takes no inputs.</p>`;
   const val = i => (i.name==="ref" && kind==="update" && releaseTag(a)) || ((b.inputs||{})[i.name] ?? i.default);
-  const label = i => `${esc(i.description||i.name)}${i.required?" (required)":""}<small>${esc(i.name)}</small>`;
-  return `<div class="grid">${s.inputs.map(i=>{
+  const label = i => i.name==="ref" ? `${esc(a.name)} version` : `${esc(i.description||i.name)}${i.required?" (required)":""}<small>${esc(i.name)}</small>`;
+  const apps = appInputs(s.inputs);
+  const show = i => {
     const v = val(i);
+    if(apps.includes(i.name)) return appField(a, i, i.name===apps[0] && S.appstore_ready && !isOwn(a) ? `${esc(a.base_app_name || a.appstore?.trackName || "Original")} app` : label(i), v, i.name===apps[0], kind);
     if(i.type==="boolean") return `<label class="check wide"><input type="checkbox" data-in="${esc(i.name)}" ${v==="true"?"checked":""}> ${esc(i.description||i.name)}</label>`;
     if(i.type==="choice") return `<label class="field">${label(i)}<select data-in="${esc(i.name)}">${i.options.map(o=>`<option ${o===v?"selected":""}>${esc(o)}</option>`).join("")}</select></label>`;
-    if(/url|link/i.test(i.name) || /\b(url|link)\b/i.test(i.description||""))
-      return urlField(a, i.name, label(i), v, i.default ? "Default: "+i.default : "Paste a link or upload the .ipa");
     const wide = (i.description||"").length > 40;
     return `<label class="field ${wide?"wide":""}">${label(i)}<input data-in="${esc(i.name)}" value="${esc(v)}" spellcheck="false" autocapitalize="off"
       ${i.type==="number"?'inputmode="decimal"':""} placeholder="${i.default?"Default: "+esc(i.default):i.required?"Required":"Optional"}"></label>`;
-  }).join("")}</div>`;
+  };
+  // up front: the app, the tweak's version, and anything that has to be filled in
+  const first = i => i.name===apps[0] || i.name==="ref" || (i.required && !val(i));
+  const rest = s.inputs.filter(i=>!first(i));
+  return `<div class="grid">${s.inputs.filter(first).map(show).join("")}</div>
+    ${rest.length ? `<details class="more"><summary>${CHEVRON}More options</summary><div class="grid">${rest.map(show).join("")}</div></details>` : ""}`;
 }
 async function loadWorkflow(appId, quiet=false){
   try{ await api(`/api/apps/${appId}/workflow`, {method:"POST"}); delete wfErrors[appId]; if(!quiet) toast("Inputs loaded from the workflow") }
@@ -764,33 +924,20 @@ function forkLine(a, withButton=true){
     ${withButton&&S.github_ready?`<button class="pill" data-sync="${esc(a.bundleIdentifier)}">Sync fork</button>`:""}${errs}`;
 }
 
-const STEPS = ["Start the workflow on GitHub","Build on GitHub","Download the .ipa","Publish to the source"];
-function stepIndex(b){
-  if(b.status==="done") return 4;
-  if(b.status==="importing") return 2;
-  if(b.status==="failed") return !b.run_id ? 0 : b.conclusion==="success" ? 2 : 1;
-  return b.run_id ? 1 : 0;
-}
 function runsPanel(a){
   const builds = buildsOf(a.bundleIdentifier);
   if(!builds.length) return `<h3 class="group-title">Last build</h3><p class="empty" style="padding:4px 0">No builds yet.</p>`;
-  const cur = builds[0], idx = stepIndex(cur), failed = cur.status==="failed";
-  const steps = STEPS.map((s,i)=>{
-    const state = i<idx ? "done" : i===idx ? (failed?"fail":(cur.status==="done"?"done":"now")) : "";
-    return `<li class="${state}"><span class="mark"></span><span>${esc(s)}</span></li>`}).join("");
+  const cur = builds[0], failed = cur.status==="failed";
   const result = cur.status==="done" ? `Published ${cur.imported.map(i=>esc(i.version)+(i.duplicate?" (already published)":"")).join(" and ")}.` : "";
   const older = builds.slice(1,6);
   return `<h3 class="group-title" style="margin-bottom:2px">${ACTIVE(cur)?"Building now":"Last build"}</h3>
     <p class="muted" style="font-size:13px;margin:0 0 8px">Started ${fmtDate(cur.started)}</p>
-    <ol class="steps">${steps}</ol>
+    ${stepsList(cur)}
     ${failed?`<p class="err" style="margin:10px 0 0">${esc(cur.error||"The build failed.")}</p>`:""}
     ${result?`<p style="color:var(--green);font-size:14px;margin:10px 0 0">${result}</p>`:""}
     ${cur.cleanup_error?`<p class="err" style="margin:10px 0 0">${esc(cur.cleanup_error)}</p>`:""}
     <div class="form-actions" style="margin-top:14px">
-      ${cur.run_url?`<a class="pill" href="${esc(cur.run_url)}" target="_blank" rel="noopener">Open log on GitHub</a>`:""}
-      ${ACTIVE(cur)&&cur.status!=="importing"?`<button class="pill danger" data-cancel="${cur.id}">Cancel build</button>`:""}
-      ${failed?`<button class="pill filled" data-rerun="${cur.id}">Try again</button>`:""}
-      ${failed&&(!cur.conclusion||cur.conclusion==="success")?`<button class="pill" data-retry="${cur.id}">Check again</button>`:""}
+      ${buildButtons(cur)}
     </div>
     ${older.length?`<div class="group-sub"><h4>Earlier builds</h4></div><ul class="history">${older.map(b=>{
       const st = b.status==="done"?'<span class="status ok">Published</span>':b.status==="failed"?'<span class="status bad">Failed</span>':'<span class="status busy">Running</span>';
@@ -1094,6 +1241,7 @@ function collect(root){
 }
 function actionsBody(appId, root=$("#actions")){
   const f = collect(root), inputs = {};
+  if($$("[data-appfield]", root).some(el=>picks[el.dataset.appfield].mode==="choose")) throw new Error("Choose the App Store version first.");
   $$("[data-in]", root).forEach(i=>inputs[i.dataset.in]= i.type==="checkbox" ? String(i.checked) : i.value.trim());
   const cur = S.apps[appId].build || {};
   return {build: {...cur, ...f.build, inputs: {...cur.inputs, ...inputs}}, inputs};
@@ -1110,205 +1258,9 @@ function uploadWithProgress(url, file, bar=$("#prog")){
     xhr.send(fd);
   });
 }
-/* Upload .ipa buttons next to link fields */
-function wireUploads(){
-  $$("[data-upfor]").forEach(inp=>inp.onchange=async()=>{
-    const f = inp.files[0]; if(!f) return;
-    const wrap = inp.closest(".urlfield"), target = $(`[data-in="${CSS.escape(inp.dataset.upfor)}"]`, wrap), bar = $(".progress", wrap);
-    const btn = inp.closest(".upbtn"); btn.classList.add("disabled");
-    try{
-      const u = await uploadWithProgress("/api/uploads", f, bar);
-      target.value = u.url;
-      forgetFilled(target);
-      toast(`Uploaded ${u.bundleIdentifier||f.name} ${u.version||""}. The link is filled in.`);
-      if(!S.public_reachable) toast(`GitHub can't reach ${S.public_url}. This link only works once the server is public.`, true);
-    }catch(e){ toast(e.message,true) }
-    btn.classList.remove("disabled"); bar.style.display="none"; inp.value="";
-  });
-}
-
-/* ---------------- get from App Store ---------------- */
-/* One picker per link field, keyed "app|input". It lives here, not in the page, so it
-   survives redraws: draw() fills in whichever copies of the field are on screen. */
-const pickers = {};
-const AS_STEPS = {waiting:"Waiting…", downloading:"Downloading…", decrypting:"Decrypting…", checking:"Checking…", ready:"Ready"};
-const pickerEls = key => $$(`[data-picker="${CSS.escape(key)}"]`);
-const running = p => !!p.job && !["ready","failed"].includes(p.job.state);
-const phaseOf = p => !p.open ? "closed" : running(p) ? "running" : p.job?.state==="ready" ? "done"
-  : p.status?.state==="locked" ? "locked" : p.status && p.status.state!=="ready" ? "blocked" : "choose";
-function forgetFilled(input){
-  const el = $("[data-picker]", input.closest(".urlfield"));
-  if(el && pickers[el.dataset.picker]) pickers[el.dataset.picker].filled = "";
-}
-function pickerShell(key, p, phase){
-  const b = (act, text, cls="") => `<button type="button" class="pill ${cls}" data-as="${act}" data-key="${esc(key)}">${text}</button>`;
-  if(phase==="running") return `<div class="callout"><span class="status busy" role="status" data-as-step></span>
-    <div class="form-actions">${b("cancel","Cancel")}</div></div>`;
-  if(phase==="done") return `<div class="callout"><span class="status ok" role="status">Ready. The link is filled in.</span>
-    <div class="form-actions">${b("close","Close")}</div></div>`;
-  if(phase==="locked") return `<div class="callout"><span role="status">The App Store container is locked. Unlock it, then come back here.</span>
-    <div class="form-actions"><a class="pill filled" href="/unlock" target="_blank" rel="noopener">Unlock</a>${b("check","Check again")}${b("close","Cancel")}</div></div>`;
-  if(phase==="blocked") return `<div class="callout"><span role="status">${esc(p.status.message)}</span>
-    <div class="form-actions">${b("check","Check again","filled")}${b("close","Cancel")}</div></div>`;
-  return `<div class="callout">
-    <label class="field">Version<select data-as-version data-key="${esc(key)}"><option value="">Latest</option></select></label>
-    <span data-as-note role="status"></span>
-    <button type="button" class="text-btn small" data-as="older" data-key="${esc(key)}"></button>
-    <label class="check"><input type="checkbox" data-as-acquire data-key="${esc(key)}" ${p.acquire?"checked":""}> Add it to my Apple account if it isn't there yet (free apps only)</label>
-    <span class="err" role="alert" data-as-error></span>
-    <span data-as-other hidden><span data-as-othertext></span> ${b("stopOther","Stop it","danger")}</span>
-    <div class="form-actions">${b("get","Get","filled")}${b("close","Cancel")}</div></div>`;
-}
-function draw(key){
-  const p = pickers[key]; if(!p) return;
-  const phase = phaseOf(p);
-  $$(`[data-as="toggle"][data-key="${CSS.escape(key)}"]`).forEach(btn=>btn.setAttribute("aria-expanded", String(p.open)));
-  pickerEls(key).forEach(el=>{
-    // rebuild only when the step changes, so polling doesn't close the menu or move focus
-    if(el.dataset.phase!==phase || phase==="blocked"){
-      const had = el.contains(document.activeElement);
-      el.innerHTML = phase==="closed" ? "" : pickerShell(key, p, phase);
-      el.dataset.phase = phase;
-      if(had) $("select, a, button", el)?.focus();
-    }
-    if(phase==="running") $("[data-as-step]", el).textContent = AS_STEPS[p.job.state] || AS_STEPS.waiting;
-    if(phase!=="choose") return;
-    const select = $("[data-as-version]", el), list = [...p.pages.values()].flat();
-    list.forEach((v,i)=>{
-      if(select.options[i+1]?.value===v.id) return;
-      const old = [...select.options].find(o=>o.value===v.id);
-      select.add(old || new Option([v.version, fmtDay(v.date)].filter(Boolean).join(" · "), v.id), select.options[i+1] || null);
-    });
-    select.value = p.version;
-    $("[data-as-note]", el).textContent = p.listError ? `Couldn't list versions: ${p.listError} You can still get the latest.`
-      : p.loading ? "Loading version names…" : "";
-    const older = $('[data-as="older"]', el);
-    older.hidden = p.loading || !(p.listError || p.next);
-    older.textContent = p.listError ? "Try the list again" : "Show older";
-    $("[data-as-error]", el).textContent = p.error;
-    const other = p.status?.running;
-    $("[data-as-other]", el).hidden = !other;
-    if(other) $("[data-as-othertext]", el).textContent = `Already getting ${other.bundle_id}: ${AS_STEPS[other.state]||""}`;
-  });
-}
-function openPicker(key){
-  const [appId, input] = key.split("|");
-  pickers[key] = Object.assign(pickers[key] || {appId, input, filled:""},
-    {open:true, version:"", acquire:false, job:null, status:null, pages:new Map(), before:"", next:null, loading:false, listError:"", error:""});
-  draw(key);
-  checkStatus(key);
-}
-async function checkStatus(key, list=true){
-  const p = pickers[key], asked = p.asked = {}, wasLocked = p.status?.state==="locked";
-  let status;
-  try{ status = await api("/api/appstore/status") }
-  catch(e){ status = {state:"unreachable", message: e.message} }
-  if(p.asked!==asked) return;        // a newer check is on its way
-  p.status = status;
-  if(wasLocked && p.status.state==="ready") p.error = "";   // it said "locked"
-  draw(key);
-  if(list && p.open && p.status.state==="ready") listVersions(key);
-}
-async function listVersions(key){
-  const p = pickers[key];
-  clearTimeout(p.listTimer);
-  if(!p.open || running(p)) return;
-  p.loading = true; p.listError = ""; draw(key);
-  const before = p.before, pages = p.pages;
-  try{
-    const r = await api(`/api/appstore/versions?app_id=${encodeURIComponent(p.appId)}${before?"&before="+before:""}`);
-    if(pages!==p.pages || !p.open || running(p)) return;   // closed, reopened or fetching meanwhile
-    pages.set(before, r.versions); p.loading = r.loading;
-    if(r.loading) p.listTimer = setTimeout(()=>listVersions(key), 2000);
-    else p.next = r.next;
-  }catch(e){
-    if(pages!==p.pages) return;
-    p.loading = false; p.listError = e.message;
-    checkStatus(key, false);         // it may have locked itself
-  }
-  draw(key);
-}
-function closePicker(key){
-  const p = pickers[key];
-  clearTimeout(p.listTimer);
-  Object.assign(p, {open:false, job:null, loading:false});
-  draw(key);
-  $(`[data-as="toggle"][data-key="${CSS.escape(key)}"]`)?.focus();
-}
-async function getApp(key){
-  const p = pickers[key];
-  clearTimeout(p.listTimer);
-  const asked = {state:"waiting"};   // shown until the server answers
-  const acquire = p.acquire;         // the tick counts for one try
-  Object.assign(p, {error:"", loading:false, job:asked, acquire:false});
-  draw(key);
-  try{
-    const job = await api("/api/appstore/fetch", {method:"POST", body: JSON.stringify({app_id: p.appId, version_id: p.version || null, acquire})});
-    if(p.job!==asked) return api(`/api/appstore/jobs/${job.id}`, {method:"DELETE"}).catch(()=>{});   // cancelled meanwhile
-    p.job = job;
-  }catch(e){ if(p.job!==asked) return; p.job = null; p.error = e.message; draw(key); return checkStatus(key) }
-  draw(key);
-  followJob(key, 0);
-}
-function followJob(key, misses){
-  const p = pickers[key], id = p.job?.id;
-  setTimeout(async ()=>{
-    if(p.job?.id!==id) return;
-    let job;
-    try{ job = await api(`/api/appstore/jobs/${id}`) }
-    catch(e){
-      if(p.job?.id!==id) return;
-      if(e.status!==404 && misses<30) return followJob(key, misses+1);
-      p.job = null; p.error = e.message; toast(e.message, true); return draw(key);
-    }
-    if(p.job?.id!==id) return;
-    p.job = job;
-    if(job.state==="failed"){
-      p.job = null; p.error = job.error.message; toast(p.error, true); draw(key);
-      return checkStatus(key);
-    }
-    if(job.state==="ready") return fillLink(key, job);
-    draw(key);
-    followJob(key, 0);
-  }, 2000);
-}
-function fillLink(key, job){
-  const p = pickers[key];
-  p.filled = job.url;
-  S.uploads = [...(S.uploads||[]), {url: job.url}];
-  pickerEls(key).forEach(el=>{ $(`[data-in="${CSS.escape(p.input)}"]`, el.closest(".urlfield")).value = job.url });
-  draw(key);
-  toast(`Downloaded ${job.bundle_id} ${job.version}. The link is filled in.`);
-  if(!S.public_reachable) toast(`GitHub can't reach ${S.public_url}. This link only works once the server is public.`, true);
-}
-document.addEventListener("click", async e => {
-  const btn = e.target.closest("[data-as]"); if(!btn) return;
-  const key = btn.dataset.key, p = pickers[key], act = btn.dataset.as;
-  if(act==="toggle") return !p?.open ? openPicker(key) : running(p) ? undefined : closePicker(key);
-  if(act==="close") return closePicker(key);
-  if(act==="get") return getApp(key);
-  if(act==="check"){ p.status = null; p.error = p.listError = ""; draw(key); return checkStatus(key) }
-  if(act==="older"){ if(!p.listError){ p.before = p.next; p.next = null } return listVersions(key) }
-  const id = act==="cancel" ? p.job?.id : p.status?.running?.id;
-  btn.disabled = true;
-  if(id) try{ await api(`/api/appstore/jobs/${id}`, {method:"DELETE"}) }
-  catch(err){ if(err.status!==404){ btn.disabled = false; return toast(err.message, true) } }
-  p.job = null; p.error = ""; draw(key);
-  checkStatus(key);
-});
-document.addEventListener("change", e => {
-  const el = e.target.closest("[data-as-version], [data-as-acquire]"); if(!el) return;
-  const p = pickers[el.dataset.key];
-  if(el.type==="checkbox") p.acquire = el.checked; else p.version = el.value;
-});
-/* back from the unlock page: carry on by itself */
-window.addEventListener("focus", () => {
-  Object.entries(pickers).forEach(([key,p]) => { if(phaseOf(p)==="locked") checkStatus(key) });
-});
-document.addEventListener("input", e => { if(e.target.matches(".urlfield [data-in]")) forgetFilled(e.target) });
-
 function wire(){
-  Object.keys(pickers).forEach(draw);
+  $$("[data-appfield]").forEach(el=>{ const key = el.dataset.appfield, p = picks[key];
+    if(p.mode==="choose") p.list && !p.list.locked ? drawVersions(key) : loadVersions(key) });
   $$("[data-copy]").forEach(b=>b.onclick=async()=>{
     if(await copyText(b.dataset.copy)) toast("Source link copied");
     else { window.prompt("Copy the source link:", b.dataset.copy) }
@@ -1336,7 +1288,6 @@ function wire(){
     if(buildRepo(b) && b.workflow && S.github_ready && !schemaFor(b) && !wfTried.has(key)){ wfTried.add(key); loadWorkflow(appId, true) }
   }
   if(view==="home") wireHome();
-  wireUploads();
   $$("[data-sync]").forEach(btn=>btn.onclick=async()=>{
     const a = S.apps[btn.dataset.sync], f = a.upstream.fork;
     if(!confirm(`Pull ${plural(f.behind,"commit")} from ${f.parent} into ${buildRepo(a.build)} (${f.ref})?\n\nThis changes your fork on GitHub, like its Sync fork button.`)) return;
@@ -1352,9 +1303,7 @@ function wire(){
     const act = btn.dataset.act; btn.disabled = true;
     try{
       if(act==="checkUpdates"){
-        const ids = Object.keys(S.apps);
-        await Promise.all([api("/api/updates/check", {method:"POST"}),
-          ...ids.map(id=>api(`/api/apps/${id}/appstore`, {method:"POST"}).catch(()=>{}))]);
+        await api("/api/updates/check", {method:"POST"});
         toast("Checked releases, forks and the App Store");
       }
       if(act==="loadWorkflow"){ await api(`/api/apps/${appId}`, {method:"PUT", body: JSON.stringify({build: actionsBody(appId).build})}); return loadWorkflow(appId) }
@@ -1363,7 +1312,7 @@ function wire(){
         const {build, inputs} = actionsBody(appId);
         await api(`/api/apps/${appId}`, {method:"PUT", body: JSON.stringify({build})});
         await api(`/api/apps/${appId}/build`, {method:"POST", body: JSON.stringify({inputs})});
-        toast("Build started on GitHub");
+        forgetPicks(appId);
       }
       if(act==="saveListing"){
         const body = collect($("#listing")), was = S.apps[appId].kind || "tweak";
@@ -1395,12 +1344,21 @@ function wire(){
   });
 }
 
+document.addEventListener("click", async e => {
+  const btn = e.target.closest("[data-cancel], [data-retry]"); if(!btn) return;
+  const id = btn.dataset.cancel;
+  if(id && !confirm("Cancel this build?\n\nIts run on GitHub is cancelled too, if it has started.")) return;
+  btn.disabled = true;
+  try{ await api(id ? `/api/builds/${id}/cancel` : `/api/builds/${btn.dataset.retry}/retry`, {method:"POST"}); toast(id ? "Build cancelled" : "Checking the run again") }
+  catch(err){ toast(err.message, true); btn.disabled = false }
+  refreshLive();
+});
 /* "Try again": a new run with the failed build's inputs. Delegated, so it works on any page. */
 document.addEventListener("click", async e => {
   const btn = e.target.closest("[data-rerun]"); if(!btn) return;
   e.preventDefault(); e.stopPropagation();
   btn.disabled = true;
-  try{ await api(`/api/builds/${btn.dataset.rerun}/rerun`, {method:"POST"}); toast("Started a new run on GitHub") }
+  try{ await api(`/api/builds/${btn.dataset.rerun}/rerun${btn.hasAttribute("data-acquire")?"?acquire=true":""}`, {method:"POST"}) }
   catch(err){ toast(err.message, true) }
   btn.disabled = false; load();
 });
@@ -1422,13 +1380,6 @@ document.addEventListener("change", e => {
 
 /* parts that refresh while a build runs, without touching the forms */
 function wireLive(){
-  $$("#runs [data-retry]").forEach(b=>b.onclick=async()=>{ try{ await api(`/api/builds/${b.dataset.retry}/retry`,{method:"POST"}); toast("Checking the run again") }catch(e){ toast(e.message,true) } refreshLive() });
-  $$("#runs [data-cancel]").forEach(b=>b.onclick=async()=>{
-    if(!confirm("Cancel this build?\n\nIts run on GitHub is cancelled too, if it has started.")) return;
-    b.disabled = true;
-    try{ await api(`/api/builds/${b.dataset.cancel}/cancel`,{method:"POST"}); toast("Build cancelled") }catch(e){ toast(e.message,true); b.disabled = false }
-    refreshLive();
-  });
   $$("#versions [data-vact]").forEach(btn=>btn.onclick=async()=>{
     const li = btn.closest("li"), vid = li.dataset.vid, v = S.versions.find(x=>x.id===vid), act = btn.dataset.vact;
     try{
@@ -1453,7 +1404,8 @@ async function refreshLive(){
   if(view==="home"){
     const done = prev.builds.filter(ACTIVE).map(b=>S.builds.find(x=>x.id===b.id)).filter(b=>b && !ACTIVE(b));
     done.forEach(b=>{ const n = S.apps[b.bundleIdentifier]?.name || "Build";
-      b.status==="done" ? toast(`${n}: published to the source`) : b.conclusion!=="cancelled" && toast(`${n}: the build failed`, true) });
+      b.status==="done" ? toast(`${n}: published to the source`) : b.conclusion!=="cancelled" && toast(b.pending ? `${n}: ${b.error}` : `${n}: the build failed`, true) });
+    if(done.length) return renderKeeping();   // the app leaves Updates once it's published
     refreshHome(); return schedulePoll();
   }
   // Add app and Source are forms: never re-draw them, or what you've typed is lost.
@@ -1482,8 +1434,9 @@ async function refreshLive(){
 let pollTimer = null;
 function schedulePoll(){
   clearTimeout(pollTimer);
-  if(S.builds.some(ACTIVE)) pollTimer = setTimeout(()=>refreshLive().catch(()=>schedulePoll()), 8000);
+  if(S.builds.some(ACTIVE)) pollTimer = setTimeout(()=>refreshLive().catch(()=>schedulePoll()), S.builds.some(b=>["locked","getting"].includes(b.status)) ? 3000 : 8000);
 }
+restoreKept();
 load().catch(e=>{ $("#main").innerHTML = `<p class="empty">Couldn't load the dashboard: ${esc(e.message)}</p>` });
 </script>
 </body>

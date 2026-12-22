@@ -21,10 +21,10 @@ LOGIN_LIMIT = 20 * 60       # an abandoned login would keep everything else wait
 
 # Every failure becomes one of these. What the tools printed is never passed on.
 MESSAGES = {
-    "locked": "The App Store container is locked. Open its console and run: appstore unlock",
+    "locked": "The App Store vault is locked.",
     "needs_model": "Import your UnfairPlay file first. The README has the command.",
     "needs_login": "Apple wants you to sign in again. Open the App Store container's console and run: appstore login",
-    "not_owned": "Your Apple account doesn't have this app yet. Tick the box to add it, if it's free.",
+    "not_owned": "Your Apple account doesn't have this app yet.",
     "paid": "This is a paid app your Apple account doesn't own. Only free apps can be added.",
     "not_found": "The App Store doesn't have this app in your account's country.",
     "model_mismatch": "The UnfairPlay file doesn't match the signed-in Apple account. Make a new one on your Mac and import it.",

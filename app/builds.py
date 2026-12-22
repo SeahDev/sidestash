@@ -1,4 +1,9 @@
-"""Run a build repo's IPA workflow on GitHub Actions, wait for it, import the result."""
+"""Run a build repo's IPA workflow on GitHub Actions, wait for it, import the result.
+
+A build whose inputs ask for an App Store app gets that first. It's "pending" until
+its run is sent to GitHub: "locked" while the vault waits for its passphrase, then
+"getting". Everything it needs is saved, so a restart picks it up again.
+"""
 import asyncio
 import datetime as dt
 import logging
@@ -10,7 +15,7 @@ from pathlib import Path
 
 import httpx
 
-from . import uploads
+from . import appstore, uploads
 from .enrich import GITHUB_TOKEN, gh_headers
 from .ingest import ingest
 from .ipa import INFO_RE
@@ -20,6 +25,7 @@ log = logging.getLogger("builds")
 API = "https://api.github.com"
 POLL_SECONDS = 30
 TIMEOUT = dt.timedelta(hours=3)
+UNLOCK_POLL = 3  # seconds between looks at a locked vault
 MAX_MISSES = 10  # failed polls in a row (about 5 minutes) before a build is marked failed
 PLAIN_FILES = {".txt", ".log", ".md", ".json", ".xml", ".html", ".plist", ".yml", ".yaml", ".csv", ".sha256"}
 DEB = re.compile(r"(?<![a-z0-9])debs?(?![a-z0-9])")   # "package-deb", but not "app-debug" or a commit like 91deb28
@@ -57,7 +63,9 @@ def _set(build: dict, **kw):
     store.save()
 
 
-async def start_build(bundle_id: str, inputs: dict) -> dict:
+async def start_build(bundle_id: str, inputs: dict, base: str = "", acquire: bool = False, links: dict | None = None) -> dict:
+    """base: the address App Store apps are offered to GitHub at. acquire: may add a free app to the
+    Apple account. links: apps an earlier try already got, by input."""
     if not GITHUB_TOKEN:
         raise BuildError("Set GITHUB_TOKEN on the container to run builds on GitHub Actions.")
     app = store.data["apps"].get(bundle_id)
@@ -78,7 +86,75 @@ async def start_build(bundle_id: str, inputs: dict) -> dict:
         if missing:
             raise BuildError("Fill in: " + ", ".join(missing) + ".")
     clean_inputs = {k: str(v) for k, v in inputs.items() if str(v).strip() != ""}
-    started = dt.datetime.now(dt.timezone.utc)
+    build = {
+        "id": new_id(), "bundleIdentifier": bundle_id, "fork": fork, "workflow": wf, "ref": ref,
+        "status": "queued", "pending": True, "conclusion": None, "run_id": None, "run_url": None,
+        "started": now_iso(), "updated": now_iso(), "imported": [], "error": None, "inputs": clean_inputs,
+    }
+    try:
+        wants = appstore.chosen(clean_inputs)
+        if wants:
+            if not appstore.configured():
+                raise BuildError("The App Store container isn't set up. Use your own .ipa or link instead.")
+            if not uploads.reachable_from_internet(base):
+                raise BuildError(f"GitHub can't reach {base or 'this server'} to download the app. Set PUBLIC_URL to your public address.")
+            appstore.bundle_for(app)
+            vault = await appstore.status()
+            if vault["state"] not in ("ready", "locked"):
+                raise BuildError(vault["message"])
+            locked = vault["state"] == "locked"
+            build.update(status="locked" if locked else "getting", waited=locked, base=base, acquire=acquire,
+                         links={k: v for k, v in (links or {}).items() if k in wants})
+    except appstore.AppStoreError as e:
+        raise BuildError(str(e)) from None
+    if not wants:
+        await _dispatch(build)
+
+    cfg["inputs"] = {**cfg.get("inputs", {}), **inputs}  # remember what you last used
+    store.data["builds"].insert(0, build)
+    del store.data["builds"][30:]
+    store.save()
+    watch(build)
+    return build
+
+
+async def _get_apps(build: dict) -> None:
+    """Get each App Store app the build asks for, waiting for the vault if it's locked."""
+    app = store.data["apps"].get(build["bundleIdentifier"])
+    if not app:
+        raise BuildError("This app was removed.")
+    bundle = appstore.bundle_for(app)
+    give_up = dt.datetime.now(dt.timezone.utc) + TIMEOUT
+    for name, version_id in appstore.chosen(build["inputs"]).items():
+        misses = 0
+        while not uploads.usable(build["links"].get(name, "")):
+            vault = await appstore.status()
+            waiting = build["status"] == "locked"
+            misses = misses + 1 if vault["state"] == "unreachable" else 0
+            if vault["state"] == "locked" or (waiting and 0 < misses < MAX_MISSES):   # it may be restarting
+                if not waiting:
+                    _set(build, status="locked", waited=True)
+                if dt.datetime.now(dt.timezone.utc) > give_up:
+                    raise BuildError("The App Store vault wasn't unlocked in time.")
+                await asyncio.sleep(UNLOCK_POLL)
+                continue
+            if vault["state"] != "ready":
+                raise appstore.AppStoreError(vault["state"], vault["message"])
+            if build["status"] != "getting":
+                _set(build, status="getting")
+            try:
+                link, version = await appstore.fetch(bundle, version_id, bool(build.get("acquire")), build["base"])
+            except appstore.AppStoreError as e:
+                if e.code == "locked":     # it locked itself just then
+                    continue
+                raise
+            build["links"][name] = link
+            _set(build, got=version)
+
+
+async def _dispatch(build: dict) -> None:
+    """Start the workflow run."""
+    fork, wf = build["fork"], build["workflow"]
     async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
         # The newest run before this one, so the fallback in _find_run can match
         # by run ID instead of by time (the server's clock may not agree with GitHub's).
@@ -90,8 +166,11 @@ async def start_build(bundle_id: str, inputs: dict) -> dict:
                 after_run_id = runs[0]["id"] if runs else 0
         except (httpx.HTTPError, ValueError, KeyError):
             pass
+        # Saved before asking, so a restart looks for this run and never starts a second one.
+        _set(build, pending=False, status="starting", after_run_id=after_run_id, dispatched=now_iso())
         r = await c.post(f"{API}/repos/{fork}/actions/workflows/{wf}/dispatches",
-                         json={"ref": ref, "inputs": clean_inputs, "return_run_details": True})
+                         json={"ref": build["ref"], "inputs": {**build["inputs"], **build.get("links", {})},
+                               "return_run_details": True})
     if r.status_code == 422:
         raise BuildError(f"GitHub refused the inputs or branch: {r.json().get('message', r.text[:200])}")
     if r.status_code not in (200, 204):
@@ -103,24 +182,12 @@ async def start_build(bundle_id: str, inputs: dict) -> dict:
         run = r.json() if r.status_code == 200 else {}
     except ValueError:
         run = {}
-    run_id, run_url = run.get("workflow_run_id"), run.get("html_url")
-
-    cfg["inputs"] = {**cfg.get("inputs", {}), **inputs}  # remember what you last used
-    build = {
-        "id": new_id(), "bundleIdentifier": bundle_id, "fork": fork, "workflow": wf,
-        "status": "queued", "conclusion": None, "run_id": run_id, "run_url": run_url,
-        "started": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "updated": now_iso(), "after_run_id": after_run_id,
-        # only a run GitHub named is certainly ours; _find_run's match is a good guess
-        "run_confirmed": bool(run_id), "imported": [], "error": None, "inputs": clean_inputs,
-    }
-    store.data["builds"].insert(0, build)
-    del store.data["builds"][30:]
-    store.save()
-    watch(build)
-    return build
+    run_id = run.get("workflow_run_id")
+    # only a run GitHub named is certainly ours; _find_run's match is a good guess
+    _set(build, status="queued", run_id=run_id, run_url=run.get("html_url"), run_confirmed=bool(run_id))
 
 
-async def retry_build(build_id: str) -> dict:
+async def retry_build(build_id: str, base: str = "", acquire: bool = False) -> dict:
     """Start a new run with a failed build's inputs (e.g. GitHub had no runner free)."""
     old = store.find_build(build_id)
     if not old:
@@ -132,7 +199,7 @@ async def retry_build(build_id: str) -> dict:
         uploads.check_links(inputs.values())
     except LookupError as e:
         raise BuildError(str(e))
-    return await start_build(old["bundleIdentifier"], inputs)
+    return await start_build(old["bundleIdentifier"], inputs, base, acquire, old.get("links"))
 
 
 async def cancel_build(build_id: str) -> dict:
@@ -144,9 +211,12 @@ async def cancel_build(build_id: str) -> dict:
         raise BuildError("That build has already finished.")
     if build["status"] == "importing":
         raise BuildError("The build already worked and is being published. Wait a moment.")
+    if build["status"] == "starting":     # stopping now could leave a run nobody is watching
+        raise BuildError("The build is just starting on GitHub. Try again in a moment.")
     task = _tasks.pop(build_id, None)
     if task and not task.done():
         task.cancel()
+        await asyncio.wait([task], timeout=15)     # lets a download in progress be stopped too
     if build["run_id"]:
         async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
             r = await c.post(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}/cancel")
@@ -170,6 +240,19 @@ def resume_unfinished():
             watch(b)
 
 
+async def shutdown() -> None:
+    """Sidestash is stopping. Downloads are dropped, and start again with it."""
+    getting = [t for b in store.data["builds"] if b.get("pending") and (t := _tasks.get(b["id"])) and not t.done()]
+    for t in getting:
+        t.cancel()
+    if getting:
+        await asyncio.wait(getting, timeout=8)
+
+
+def _sent(build: dict) -> dt.datetime:
+    return _parse(build.get("dispatched") or build["started"])
+
+
 async def _find_run(c: httpx.AsyncClient, build: dict) -> dict | None:
     claimed = {b["run_id"] for b in store.data["builds"] if b["run_id"]}
     r = await c.get(f"{API}/repos/{build['fork']}/actions/workflows/{build['workflow']}/runs",
@@ -178,7 +261,7 @@ async def _find_run(c: httpx.AsyncClient, build: dict) -> dict | None:
     after = build.get("after_run_id")
     # Without a run ID from before the dispatch, match by time, allowing for the
     # server's clock running a couple of minutes ahead of GitHub's.
-    since = _parse(build["started"]) - dt.timedelta(minutes=2)
+    since = _sent(build) - dt.timedelta(minutes=2)
     for run in sorted(r.json().get("workflow_runs", []), key=lambda x: x["id"]):
         if run["id"] in claimed:
             continue
@@ -189,9 +272,14 @@ async def _find_run(c: httpx.AsyncClient, build: dict) -> dict | None:
 
 async def _watch(build: dict):
     try:
+        if build.get("pending"):
+            await _get_apps(build)
+            await _dispatch(build)
+        elif build["status"] == "starting":     # a restart cut _dispatch off
+            _set(build, status="queued")
         async with httpx.AsyncClient(timeout=60, headers=gh_headers(), follow_redirects=True) as c:
             misses = 0
-            while _parse(build["started"]) + TIMEOUT > dt.datetime.now(dt.timezone.utc):
+            while _sent(build) + TIMEOUT > dt.datetime.now(dt.timezone.utc):
                 if not build["run_id"]:
                     run = await _find_run(c, build)
                     if run:
@@ -229,6 +317,8 @@ async def _watch(build: dict):
                         return
                 await asyncio.sleep(POLL_SECONDS)
             _set(build, status="failed", error="Gave up waiting after 3 hours.")
+    except appstore.AppStoreError as e:
+        _set(build, status="failed", error=str(e), error_code=e.code)
     except Exception as e:
         if isinstance(e, httpx.HTTPError):   # its text and traceback can quote a signed download link
             log.error("build watcher failed: %s", friendly(e))
@@ -290,7 +380,7 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
         _set(build, cleanup_error="GitHub didn't confirm which run was this build's, so its files were left there. They expire on their own.")
         return
     # The decrypted IPA it was built from isn't needed any more.
-    uploads.remove_linked((build.get("inputs") or {}).values())
+    uploads.remove_linked([*(build.get("inputs") or {}).values(), *(build.get("links") or {}).values()])
     cleanup_failed = False
     for art in artifacts:
         try:

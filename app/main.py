@@ -59,7 +59,7 @@ async def lifespan(_app):
     yield
     for t in tasks:
         t.cancel()
-    await appstore.shutdown()
+    await builds.shutdown()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -451,36 +451,7 @@ async def appstore_versions(app_id: str, before: str | None = None):
     try:
         return await appstore.versions(bundle, before)
     except appstore.AppStoreError as e:
-        raise HTTPException(502, str(e))   # never 401: the dashboard would sign you out
-
-
-@app.post("/api/appstore/fetch", status_code=202, dependencies=[dashboard])
-async def appstore_fetch(request: Request):
-    body = await request.json()
-    bundle = _appstore_bundle(body.get("app_id"))
-    version = body.get("version_id") or None
-    if version is not None and not (isinstance(version, str) and appstore.VERSION.fullmatch(version)):
-        raise HTTPException(400, "Invalid version.")
-    try:
-        job = appstore.start(bundle, version, body.get("acquire") is True, base_url(request))
-    except appstore.AppStoreError as e:
-        raise HTTPException(409, str(e))
-    return appstore.view(job)
-
-
-@app.get("/api/appstore/jobs/{job_id}", dependencies=[dashboard])
-async def appstore_job(job_id: str):
-    job = appstore.find(job_id)
-    if not job:
-        raise HTTPException(404, "Sidestash restarted or dropped this download. Try again.")
-    return appstore.view(job)
-
-
-@app.delete("/api/appstore/jobs/{job_id}", dependencies=[dashboard])
-async def appstore_cancel(job_id: str):
-    if not await appstore.cancel(job_id):
-        raise HTTPException(404)
-    return {"ok": True}
+        raise HTTPException(409 if e.code == "locked" else 502, str(e))   # never 401: the dashboard would sign you out
 
 
 @app.put("/api/source", dependencies=[admin])
@@ -793,17 +764,22 @@ async def load_workflow(bundle_id: str):
 
 @app.post("/api/apps/{bundle_id}/build", dependencies=[admin])
 async def start_build(bundle_id: str, request: Request):
-    body = await request.json()
+    inputs = (await request.json()).get("inputs") or {}
+    if appstore.wanted(inputs):
+        require_dashboard(request)
     try:
-        return await builds.start_build(bundle_id, body.get("inputs", {}))
+        return await builds.start_build(bundle_id, inputs, base_url(request))
     except builds.BuildError as e:
         raise HTTPException(400, str(e))
 
 
 @app.post("/api/builds/{build_id}/rerun", dependencies=[admin])
-async def rerun_build(build_id: str):
+async def rerun_build(build_id: str, request: Request, acquire: bool = False):
+    """acquire: the app isn't on the Apple account yet, and may be added if it's free."""
+    if appstore.wanted((store.find_build(build_id) or {}).get("inputs") or {}):
+        require_dashboard(request)
     try:
-        return await builds.retry_build(build_id)
+        return await builds.retry_build(build_id, base_url(request), acquire)
     except builds.BuildError as e:
         raise HTTPException(400, str(e))
 
@@ -825,9 +801,11 @@ async def retry_watch(build_id: str):
         raise HTTPException(400, "This build was already published. Its GitHub artifacts may have been removed.")
     if b["status"] == "importing":
         raise HTTPException(400, "This build is already being published.")
+    if b.get("pending"):
+        raise HTTPException(400, "This build never reached GitHub. Use Try again.")
     b.update(status="queued" if not b["run_id"] else "in_progress", error=None)
     if b["run_id"]:
-        b["started"] = now_iso()  # restart the 3-hour watch window
+        b["dispatched"] = now_iso()  # restart the 3-hour watch window
     store.save()
     builds.watch(b)
     return b

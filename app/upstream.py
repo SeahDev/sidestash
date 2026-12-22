@@ -3,6 +3,7 @@
 For each app this records:
   - the original repo's newest release, and whether it's newer than what you've published
   - how many commits your fork's build branch is behind the original
+  - for a modified App Store app, what the App Store has now
 and can sync the fork the same way GitHub's "Sync fork" button does.
 """
 import asyncio
@@ -16,6 +17,7 @@ import httpx
 from . import tools
 from . import shots
 from .enrich import GITHUB_RELEASES_TOKEN, gh_headers
+from .ingest import is_own, refresh_appstore
 from .store import now_iso, store
 
 log = logging.getLogger("upstream")
@@ -147,10 +149,17 @@ async def check_app(c: httpx.AsyncClient, app: dict) -> dict:
     return out
 
 
+async def _check_appstore(app: dict) -> None:
+    try:
+        await refresh_appstore(app)
+    except Exception as e:     # the last known version stays
+        log.warning("App Store lookup failed (%s)", type(e).__name__)
+
+
 async def check_all() -> dict:
     async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
         apps = list(store.data["apps"].values())
-        await asyncio.gather(*(check_app(c, a) for a in apps))
+        await asyncio.gather(*(check_app(c, a) for a in apps), *(_check_appstore(a) for a in apps if not is_own(a)))
         try:
             await tools.check_all(c)   # pinned build tools in each build repo
         except Exception:

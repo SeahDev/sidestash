@@ -114,11 +114,12 @@ out: those links are private and marked never to be cached.
 3. On the app's page, under **Build**, fill in the **Build repo**, the **Workflow file**
    (the one in `.github/workflows` that builds the IPA) and the **Branch**. Sidestash
    reads the workflow's inputs and shows them as fields.
-4. Fill in the inputs. Many workflows want a link to a decrypted .ipa: press
-   **Upload .ipa** next to that field and Sidestash fills in a private link to the
-   file, or paste a direct link from elsewhere (a Dropbox link ending in `dl=1`
-   works). GitHub downloads it, so the link must work from the internet: uploads
-   need `PUBLIC_URL` set to your public address and `/base/` forwarded.
+4. Fill in the inputs. Many workflows want a decrypted .ipa of the original app
+   (an input with `ipa` in its name, like `ipa_url`): press **Upload .ipa**, paste a
+   direct link (a Dropbox link ending in `dl=1` works), or have Sidestash
+   [get it from the App Store](#get-apps-from-the-app-store-optional). GitHub downloads
+   it, so uploads and App Store apps need `PUBLIC_URL` set to your public address
+   and `/base/` forwarded.
 5. Make sure the workflow uploads the IPA as an artifact (`actions/upload-artifact`);
    that's where Sidestash picks it up. Artifacts with "deb" in their name are skipped.
 
@@ -140,8 +141,9 @@ holding your own edits), it syncs the default branch and then merges that into
 your build branch. A conflict is left for you to resolve on GitHub.
 **Check for updates** on the Overview checks right away.
 
-For routine updates you don't need the app page: every app on the Overview has
-a **Build** button that opens the same inputs, Upload buttons included.
+For routine updates you don't need the app page: press **Update** next to the app on the
+Overview, check the version, and press **Update** again. The steps show there until the
+new version is published, and you can close the page meanwhile.
 
 **Pinned build tools.** A build repo can keep a `pins.json` that fixes each
 outside tool its workflows download (Theos, SDKs, cyan and so on) to an exact
@@ -154,9 +156,11 @@ GitHub token **Contents: Read and write** on that repo as well. Pins marked
 
 ## Get apps from the App Store (optional)
 
-Many builds need a decrypted .ipa of the original app. This adds a **Get from App Store**
-button next to **Upload .ipa**: it downloads an app your Apple account has, decrypts it, and
-fills in the private link. Use it only for apps you have a right to, and keep the decrypted
+Many builds need a decrypted .ipa of the original app. With this, a build can start from
+**Latest from the App Store** (or an older version you choose): Sidestash downloads the app your
+Apple account has, decrypts it, and passes it to the build. If the vault is locked, the build waits
+until you unlock it. If the app isn't on your account yet, it asks before adding it. Use it only for
+apps you have a right to, and keep the decrypted
 files to yourself. It uses [ipatool](https://github.com/majd/ipatool) and
 [UnfairPlay](https://github.com/DrWhax/unfairplay), and needs an Intel or AMD server.
 
@@ -212,11 +216,11 @@ starts nothing new. The unlocked files are cleared within a minute of that, or o
 download, version lookup or sign-in ending (a finished download that Sidestash doesn't collect is
 dropped after 30 minutes).
 To change the hour, set **Lock after (minutes)** on the container. Unlock it
-at `https://YOUR-SIDESTASH/unlock` (**Get from App Store** links there), or run `appstore unlock` in
+at `https://YOUR-SIDESTASH/unlock` (a waiting build links there), or run `appstore unlock` in
 its Console. In a password manager, save the passphrase as its own login for your Sidestash address
 with the username `app-store-vault`. Password managers go by address, not page, so they may offer
-your dashboard login there too: pick the vault's. Only Get from App Store needs it. The source, installs, updates, Upload .ipa
-and builds keep working while it's locked, stopped or removed.
+your dashboard login there too: pick the vault's. Only getting an app from the App Store needs it. The source,
+installs, uploads and other builds keep working while it's locked, stopped or removed.
 
 | Command | What it does |
 |---|---|

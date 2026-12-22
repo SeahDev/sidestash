@@ -99,6 +99,13 @@ def check_links(values) -> None:
         raise LookupError("The IPA you uploaded for this build has been deleted. Upload it again and start a new build.")
 
 
+def usable(link: str) -> bool:
+    """Whether a new build could still download this link, with time to spare."""
+    m = LINK.search(link)
+    return any(m and u["token"] == m.group(1) and u.get("downloads", 0) < MAX_DOWNLOADS
+               and time.time() - u.get("added_ts", 0) < MAX_AGE * 0.75 for u in _list())
+
+
 async def prune_loop() -> None:
     """Delete expired uploads as they expire, not only at startup."""
     while True:

@@ -21,10 +21,10 @@ TOKEN = "fake-token-fake-token-fake-token-fake-token"
 PASSPHRASE = "correct horse battery"
 STAGES = ("downloading", "decrypting", "checking")
 ERRORS = {
-    "locked": "The App Store container is locked. Open its console and run: appstore unlock",
+    "locked": "The App Store vault is locked.",
     "needs_login": "Apple wants you to sign in again. Open the App Store container's console and run: appstore login",
     "needs_model": "Import your UnfairPlay file first. The README has the command.",
-    "not_owned": "Your Apple account doesn't have this app yet. Tick the box to add it, if it's free.",
+    "not_owned": "Your Apple account doesn't have this app yet.",
     "busy": "The App Store container is busy with something else. Try again in a moment.",
 }
 
