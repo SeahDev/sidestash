@@ -555,7 +555,7 @@ function buildSteps(b){
   const names = [...(b.waited ? ["Unlock the App Store vault"] : []),
     ...(store ? [`Get ${baseName(a)}${b.got?" "+b.got:""}`] : []), "Build on GitHub", "Publish to the source"];
   const build = names.length - 2;
-  const at = b.status==="done" ? names.length : b.pending ? (b.waited && b.status!=="locked" ? 1 : 0) : b.status==="importing" || (failed && b.conclusion==="success") ? build+1 : build;
+  const at = b.status==="done" ? names.length : b.pending ? (b.waited && b.status!=="locked" ? 1 : 0) + (failed && b.got ? 1 : 0) : b.status==="importing" || (failed && b.conclusion==="success") ? build+1 : build;
   return {names, at, failed};
 }
 function stepsList(b){
@@ -611,17 +611,19 @@ function lockup(a, kind){
       </div>` : ""}
   </li>`;
 }
-/* redraw, keeping what's typed in the open forms */
-function renderKeeping(){
-  const forms = () => $$("[data-runform]").map(f=>[$("[data-kind]", f.closest(".lockup")).dataset.kind + f.dataset.runform, f]);
-  const fields = f => $$("[data-in], details", f).filter(el=>!el.closest("[data-appfield]"));   // picks has those
-  const kept = new Map(forms().map(([k,f])=>[k, fields(f).map(el=>[el.value, el.checked, el.open, el===document.activeElement])]));
-  render();
-  forms().forEach(([k,f])=>{ const old = kept.get(k), now = fields(f); if(old?.length!==now.length) return;
-    now.forEach((el,n)=>{ const [value, checked, open, focused] = old[n];
+/* What's typed in the open forms, so a redraw or a visit to the unlock page doesn't lose it.
+   What's picked for an app is kept in picks instead. */
+const openForms = () => $$("[data-runform], #actions").map(f=>[f.id ? view : $("[data-kind]", f.closest(".lockup")).dataset.kind + f.dataset.runform, f]);
+const formFields = f => $$("[data-in], [data-f], details", f).filter(el=>!el.closest("[data-appfield]"));
+const readForms = () => openForms().map(([k,f])=>[k, formFields(f).map(el=>[el.value, el.checked, el.open, el===document.activeElement])]);
+function fillForms(kept){
+  const old = new Map(kept);
+  openForms().forEach(([k,f])=>{ const was = old.get(k), now = formFields(f); if(was?.length!==now.length) return;
+    now.forEach((el,n)=>{ const [value, checked, open, focused] = was[n];
       if(el.tagName==="DETAILS") el.open = open; else { el.value = value; el.checked = checked }
       if(focused) el.focus() }) });
 }
+function renderKeeping(){ const kept = readForms(); render(); fillForms(kept) }
 function wireHome(){
   $$("[data-toggle-run]").forEach(btn=>btn.onclick=()=>{
     const key = btn.dataset.toggleRun;
@@ -731,10 +733,11 @@ function inputsMarkup(a, kind){
   const inputs = Object.entries(b.inputs||{});
   const isBool = v => v==="true" || v==="false";
   if(!inputs.length) return `<p class="empty" style="padding:4px 0">${buildRepo(b)&&b.workflow ? (wfErrors[a.bundleIdentifier] ? `<span class="err">${esc(wfErrors[a.bundleIdentifier])}</span>` : "Reading the workflow's inputs…") : buildRepo(b) ? "Fill in the workflow file, then save. Its inputs appear here." : "Set a build repo under Source → Builds (or below), and the workflow file. Its inputs appear here."}</p>`;
-  const apps = appInputs(inputs.map(([name])=>({name})));
+  const {apps, links} = appInputs(inputs.filter(([,v])=>!isBool(v)).map(([name])=>({name})));
   return `<div class="grid">${inputs.map(([k,v])=> isBool(v)
     ? `<label class="field">${esc(k)}<select data-in="${esc(k)}"><option ${v==="true"?"selected":""}>true</option><option ${v==="false"?"selected":""}>false</option></select></label>`
     : apps.includes(k) ? appField(a, {name:k}, esc(k), v, k===apps[0], kind)
+    : links.includes(k) ? appField(a, {name:k}, esc(k), v, false, kind, false)
     : `<label class="field">${esc(k)}<input data-in="${esc(k)}" value="${esc(v)}" spellcheck="false" autocapitalize="off" placeholder="Blank uses the workflow default"></label>`).join("")}</div>`;
 }
 
@@ -746,15 +749,16 @@ const picks = {};
 const LATEST = "appstore:latest";
 const isPinned = v => /^appstore:\d/.test(v);
 const baseName = a => a.base_app_name || a.appstore?.trackName || "the app";
-function appInputs(list){   // which inputs want an .ipa, going by their name and description
+function appInputs(list){   // which inputs want an .ipa, going by their name and description, and other links
+  list = list.filter(i=>!i.type || i.type==="string");
   const text = i => `${i.name} ${i.description||""}`;
   const links = list.filter(i=>/url|link/i.test(i.name) || /\b(url|link)\b/i.test(i.description||""));
   const ipa = links.filter(i=>/(^|[^a-z])ipa([^a-z]|$)|ipa_?url|decrypted/i.test(text(i)));
-  return (ipa.length ? ipa : links.length===1 ? links : []).map(i=>i.name);
+  return {apps: ipa.map(i=>i.name), links: ipa.length ? [] : links.map(i=>i.name)};
 }
 const deadUpload = v => /\/base\/[\w-]{20,}\//.test(v) && v.startsWith(S.public_url) && !(S.uploads||[]).some(u=>u.url===v);
-function appField(a, i, label, saved, main, kind){
-  const key = [a.bundleIdentifier, i.name, kind||""].join("|"), store = S.appstore_ready && !isOwn(a);
+function appField(a, i, label, saved, main, kind, isApp=true){   // isApp: not just some link, so the App Store is offered
+  const key = [a.bundleIdentifier, i.name, kind||""].join("|"), store = isApp && S.appstore_ready && !isOwn(a);
   let p = picks[key];
   if(!p || deadUpload(p.value)){
     let value = deadUpload(saved||"") ? "" : saved || "";
@@ -849,13 +853,14 @@ document.addEventListener("click", e => {
   const btn = e.target.closest("[data-older]");
   if(btn){ const l = picks[btn.dataset.older].list; if(!l.error){ l.before = l.next; l.next = null } loadVersions(btn.dataset.older) }
   // unlocking leaves this page: come back to the same open form
-  if(e.target.closest("[data-keep]")) sessionStorage.setItem("keep", JSON.stringify({runs:[...openRuns],
+  if(e.target.closest("[data-keep]")) sessionStorage.setItem("keep", JSON.stringify({runs:[...openRuns], forms:readForms(),
     picks: Object.entries(picks).map(([k,p])=>[k,{value:p.value, mode:p.mode}])}));
 });
 function restoreKept(){
-  const kept = JSON.parse(sessionStorage.getItem("keep") || "null"); if(!kept) return;
+  const kept = JSON.parse(sessionStorage.getItem("keep") || "null"); if(!kept) return [];
   sessionStorage.removeItem("keep");
   kept.runs.forEach(k=>openRuns.add(k)); Object.assign(picks, Object.fromEntries(kept.picks));
+  return kept.forms;
 }
 function actionsForm(a){
   const b = a.build || {inputs:{}};
@@ -890,10 +895,11 @@ function schemaInputs(b, a, kind){
   if(!s.inputs.length) return `<p class="empty" style="padding:4px 0">This workflow takes no inputs.</p>`;
   const val = i => (i.name==="ref" && kind==="update" && releaseTag(a)) || ((b.inputs||{})[i.name] ?? i.default);
   const label = i => i.name==="ref" ? `${esc(a.name)} version` : `${esc(i.description||i.name)}${i.required?" (required)":""}<small>${esc(i.name)}</small>`;
-  const apps = appInputs(s.inputs);
+  const {apps, links} = appInputs(s.inputs);
   const show = i => {
     const v = val(i);
     if(apps.includes(i.name)) return appField(a, i, i.name===apps[0] && S.appstore_ready && !isOwn(a) ? `${esc(a.base_app_name || a.appstore?.trackName || "Original")} app` : label(i), v, i.name===apps[0], kind);
+    if(links.includes(i.name)) return appField(a, i, label(i), v, false, kind, false);
     if(i.type==="boolean") return `<label class="check wide"><input type="checkbox" data-in="${esc(i.name)}" ${v==="true"?"checked":""}> ${esc(i.description||i.name)}</label>`;
     if(i.type==="choice") return `<label class="field">${label(i)}<select data-in="${esc(i.name)}">${i.options.map(o=>`<option ${o===v?"selected":""}>${esc(o)}</option>`).join("")}</select></label>`;
     const wide = (i.description||"").length > 40;
@@ -901,7 +907,7 @@ function schemaInputs(b, a, kind){
       ${i.type==="number"?'inputmode="decimal"':""} placeholder="${i.default?"Default: "+esc(i.default):i.required?"Required":"Optional"}"></label>`;
   };
   // up front: the app, the tweak's version, and anything that has to be filled in
-  const first = i => i.name===apps[0] || i.name==="ref" || (i.required && !val(i));
+  const first = i => i.name===(apps[0]||links[0]) || i.name==="ref" || (i.required && !val(i));
   const rest = s.inputs.filter(i=>!first(i));
   return `<div class="grid">${s.inputs.filter(first).map(show).join("")}</div>
     ${rest.length ? `<details class="more"><summary>${CHEVRON}More options</summary><div class="grid">${rest.map(show).join("")}</div></details>` : ""}`;
@@ -1436,8 +1442,8 @@ function schedulePoll(){
   clearTimeout(pollTimer);
   if(S.builds.some(ACTIVE)) pollTimer = setTimeout(()=>refreshLive().catch(()=>schedulePoll()), S.builds.some(b=>["locked","getting"].includes(b.status)) ? 3000 : 8000);
 }
-restoreKept();
-load().catch(e=>{ $("#main").innerHTML = `<p class="empty">Couldn't load the dashboard: ${esc(e.message)}</p>` });
+const kept = restoreKept();
+load().then(()=>fillForms(kept)).catch(e=>{ $("#main").innerHTML = `<p class="empty">Couldn't load the dashboard: ${esc(e.message)}</p>` });
 </script>
 </body>
 </html>

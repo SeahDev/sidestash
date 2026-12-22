@@ -282,24 +282,37 @@ def verify(path: Path, bundle: str) -> dict:
     return meta
 
 
-async def fetch(bundle: str, version_id: str | None, acquire: bool, base: str) -> tuple[str, str]:
-    """Get one app. Returns its private link and version. Cancelling this also stops the companion."""
+async def fetch(bundle: str, version_id: str | None, acquire: bool, base: str,
+                resume: str | None = None, started=lambda remote: None) -> tuple[str, str]:
+    """Get one app. Returns its private link and version. Cancelling this also stops the companion.
+    started is told the companion's job ID; resume picks that job up again after a crash."""
     async with _one:
         tmp = TMP_DIR / f"appstore-{secrets.token_hex(12)}.part"
         try:
             async with asyncio.timeout(LIMIT), _client() as client:
-                remote = await _ask(client, bundle, version_id, acquire)
+                remote = resume
                 try:
-                    await _wait(client, remote)
+                    if resume:
+                        try:
+                            await _wait(client, resume)
+                        except AppStoreError as e:
+                            if e.code != "lost":
+                                raise
+                            remote = None
+                    if not remote:
+                        remote = await _ask(client, bundle, version_id, acquire)
+                        started(remote)
+                        await _wait(client, remote)
                     await _take(client, remote, tmp)
                 finally:
-                    try:
-                        await _call(client, "DELETE", f"/jobs/{remote}")
-                    except AppStoreError:
-                        pass          # it expires there on its own
+                    if remote:
+                        try:
+                            await _call(client, "DELETE", f"/jobs/{remote}")
+                        except AppStoreError:
+                            pass          # it expires there on its own
             meta = await asyncio.to_thread(verify, tmp, bundle)
             uploads.prune()
-            u = uploads.add(tmp, f"{bundle}_{meta['version']}.ipa", meta)
+            u = uploads.add(tmp, f"{bundle}_{meta['version']}.ipa", meta, private=True)
             return uploads.link(base, u), meta["version"]
         except AppStoreError:
             raise

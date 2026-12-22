@@ -355,9 +355,21 @@ def logout(request: Request):
     return r
 
 
+def _public(build: dict) -> dict:
+    return {k: v for k, v in build.items() if k != "links"}
+
+
+def _shareable() -> dict:
+    """The data without the links of apps from the App Store: those are only for the build that asked."""
+    data = store.snapshot()
+    data["builds"] = [_public(b) for b in data["builds"]]
+    data["uploads"] = [u for u in data.get("uploads", []) if not u.get("private")]
+    return data
+
+
 @app.get("/api/state", dependencies=[admin])
 def state(request: Request):
-    data = store.snapshot()
+    data = _shareable()
     base = base_url(request)
     data["public_url"] = base
     data["github_ready"] = bool(builds.GITHUB_TOKEN)
@@ -372,9 +384,6 @@ def state(request: Request):
             upstream.mark_newer(rel, a["bundleIdentifier"])
         if a.get("upstream"):
             a["upstream"]["fork"] = upstream.current_fork(a)
-    # apps from the App Store are for the build that asked, so their links stay on the server
-    private = {link for b in data["builds"] for link in (b.pop("links", None) or {}).values()}
-    data["uploads"] = [u for u in data.get("uploads", []) if not any(f"/{u['token']}/" in link for link in private)]
     for u in data["uploads"]:
         u["url"] = uploads.link(base, u)
     return data
@@ -547,6 +556,8 @@ def delete_app(bundle_id: str, versions: bool = False):
     folder = (IPA_DIR / slug(bundle_id)).resolve()
     if folder.is_relative_to(IPA_DIR.resolve()) and folder.is_dir() and not any(folder.iterdir()):
         folder.rmdir()
+    uploads.remove_linked(link for b in store.data["builds"] if b["bundleIdentifier"] == bundle_id
+                          for link in (b.get("links") or {}).values())
     store.data["builds"] = [b for b in store.data["builds"] if b["bundleIdentifier"] != bundle_id]
     for m in (store.data["apps"][bundle_id].get("screenshot_mirrors") or {}).values():
         (ICON_DIR / m["path"].rsplit("/", 1)[-1]).unlink(missing_ok=True)
@@ -692,7 +703,7 @@ def backup():
     stamp = time.strftime("%Y-%m-%d")
     out = TMP_DIR / f"backup-{new_id()}.zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("db.json", json.dumps(store.snapshot(), indent=2))
+        z.writestr("db.json", json.dumps(_shareable(), indent=2))
         for f in sorted(ICON_DIR.iterdir()):
             if f.is_file():
                 z.write(f, f"icons/{f.name}")
@@ -763,10 +774,6 @@ async def load_workflow(bundle_id: str):
     cfg["schema"] = {"fork_repo": fork, "workflow": wf, "ref": ref, "inputs": inputs, "fetched": now_iso()}
     store.save()
     return cfg["schema"]
-
-
-def _public(build: dict) -> dict:
-    return {k: v for k, v in build.items() if k != "links"}
 
 
 @app.post("/api/apps/{bundle_id}/build", dependencies=[admin])

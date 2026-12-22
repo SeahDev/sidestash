@@ -29,14 +29,15 @@ def _list() -> list[dict]:
     return store.data.setdefault("uploads", [])
 
 
-def add(tmp: Path, original_name: str, meta: dict) -> dict:
+def add(tmp: Path, original_name: str, meta: dict, private: bool = False) -> dict:
+    """private: only the build that asked for it may know the link, so the dashboard isn't told."""
     stored = f"{new_id()}.ipa"
     tmp.rename(UPLOAD_DIR / stored)
     u = {
         "id": new_id(), "token": secrets.token_urlsafe(24), "stored": stored,
         "filename": re.sub(r"[^A-Za-z0-9._-]", "_", original_name) or "app.ipa",
         "bundleIdentifier": meta.get("bundleIdentifier", ""), "version": meta.get("version", ""),
-        "size": (UPLOAD_DIR / stored).stat().st_size, "added": now_iso(), "added_ts": time.time(),
+        "size": (UPLOAD_DIR / stored).stat().st_size, "added": now_iso(), "added_ts": time.time(), "private": private,
     }
     _list().append(u)
     store.save()

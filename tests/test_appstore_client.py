@@ -1,6 +1,7 @@
 """Apps from the App Store, on the Sidestash side, against the pretend container in fake_companion.py."""
 import atexit
 import base64
+import io
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import zipfile
 from unittest.mock import patch
 
 import httpx
@@ -54,6 +56,7 @@ class AppStoreTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.sent, self.asked_github, self.run = [], [], ("in_progress", None)
+        self.runs, self.dispatch, self.offline = [], None, False
         client = httpx.AsyncClient
         p = patch.object(builds.httpx, "AsyncClient", lambda **kw: client(**kw) if "base_url" in kw else
                          client(transport=httpx.MockTransport(self.github), **{k: v for k, v in kw.items() if k != "transport"}))
@@ -102,12 +105,16 @@ class AppStoreTests(unittest.TestCase):
         if request.method == "POST" and request.url.path.endswith("/dispatches"):
             self.sent.append(json.loads(request.content)["inputs"])
             self.asked_github.append(str(request.headers) + request.content.decode())
+            if self.dispatch:
+                return self.dispatch(request)
             return httpx.Response(200, json={"workflow_run_id": 42, "html_url": "https://github.com/run"})
         if request.url.path.endswith("/runs/42"):
             return httpx.Response(200, json={"status": self.run[0], "conclusion": self.run[1]})
         if request.url.path.endswith("/cancel"):
+            if self.offline:
+                raise httpx.ConnectTimeout("", request=request)
             return httpx.Response(202)
-        return httpx.Response(200, json={"workflow_runs": []})
+        return httpx.Response(200, json={"workflow_runs": self.runs})
 
     def assert_nothing_kept(self):
         self.assertEqual(list(store_mod.TMP_DIR.glob("appstore-*")), [])
@@ -309,6 +316,87 @@ class AppStoreTests(unittest.TestCase):
         store_mod.store.data["apps"]["com.example.tweak"]["appstore_bundle_id"] = "com.example.swapped"
         self.until(self.call("POST", f"/api/builds/{build['id']}/rerun").json()["id"], "failed")
         self.assertEqual(self.fake.state.last["bundle_id"], "com.example.swapped")
+
+    def test_github_may_have_started_a_run_without_answering(self):
+        def lost(request):
+            self.runs = [{"id": 42, "html_url": "u", "status": "queued"}]
+            raise httpx.ReadTimeout("", request=request)
+        self.dispatch = lost
+        build = self.until(self.start(), "in_progress", "failed")
+        self.assertEqual((build["status"], build["run_id"], len(self.sent)), ("in_progress", 42, 1))
+
+    def test_refused_run_is_never_matched_to_another(self):
+        self.dispatch = lambda r: httpx.Response(422, json={"message": "no such branch"})
+        build = self.until(self.start(), "failed")
+        self.runs = [{"id": 99, "html_url": "u", "status": "queued"}]
+        self.assertEqual(self.call("POST", f"/api/builds/{build['id']}/retry").status_code, 400)
+        self.dispatch = None
+        self.until(self.call("POST", f"/api/builds/{build['id']}/rerun").json()["id"], "in_progress")
+
+    def test_two_builds_never_share_a_run(self):
+        self.dispatch = lambda r: httpx.Response(204)
+        both = [self.start("https://a.example/a.ipa"), self.start("https://a.example/a.ipa")]
+        self.runs = [{"id": n, "html_url": "u", "status": "queued"} for n in (42, 43)]
+        for _ in range(500):
+            ids = {store_mod.store.find_build(b)["run_id"] for b in both}
+            if None not in ids:
+                break
+            time.sleep(0.01)
+        self.assertEqual(ids, {42, 43})
+
+    def test_run_that_never_appears(self):
+        self.dispatch = lambda r: httpx.Response(204)
+        with patch.object(builds, "NO_RUN", builds.dt.timedelta(seconds=0.05)):
+            self.assertIn("never listed", self.until(self.start(), "failed")["error"])
+
+    def test_crash_picks_the_same_download_up_again(self):
+        self.fake = fake.make_app(delay=60)
+        with patch.object(appstore, "TRANSPORT", httpx.ASGITransport(self.fake)):
+            build = self.start()
+            for _ in range(500):
+                if store_mod.store.find_build(build).get("remote"):
+                    break
+                time.sleep(0.01)
+            with patch.object(appstore, "_call", side_effect=appstore.AppStoreError("unreachable")):
+                self.client.__exit__(None, None, None)      # it can't tell the companion to stop
+            self.assertEqual(len(self.fake.state.jobs), 1)
+            self.fake.state.last["started"] -= 1000         # done meanwhile
+            self.client.__enter__()
+            self.assertEqual(self.until(build, "in_progress", "failed")["status"], "in_progress")
+        self.assertEqual(self.fake.state.log.count("POST /fetch"), 1)
+
+    def test_app_store_links_never_leave_through_state_or_a_backup(self):
+        self.run = ("completed", "failure")
+        self.until(self.start(), "failed")
+        token = store_mod.store.data["uploads"][0]["token"]
+        db = lambda: zipfile.ZipFile(io.BytesIO(self.client.get("/api/backup").content)).read("db.json").decode()
+        self.assertNotIn(token, db())
+        self.assertEqual(self.client.delete("/api/apps/com.example.tweak").status_code, 200)
+        self.assertNotIn(token, self.client.get("/api/state").text + db())
+        self.assertEqual(store_mod.store.data["uploads"], [])
+
+    def test_cancel_while_github_is_unreachable_keeps_watching(self):
+        build = self.until(self.start(), "in_progress")["id"]
+        self.offline = True
+        self.assertEqual(self.call("POST", f"/api/builds/{build}/cancel").status_code, 400)
+        self.run = ("completed", "failure")
+        self.assertEqual(self.until(build, "failed")["conclusion"], "failure")
+
+    def test_try_again_with_a_good_copy_needs_no_companion(self):
+        self.run = ("completed", "failure")
+        build = self.until(self.start(), "failed")
+        self.fake.state.mode = "needs_login"
+        self.assertEqual(self.call("POST", f"/api/builds/{build['id']}/rerun").status_code, 200)
+
+    def test_locked_build_expires_even_across_a_restart(self):
+        self.fake.state.mode = "locked"
+        build = self.start()
+        self.client.__exit__(None, None, None)
+        store_mod.store.find_build(build)["started"] = "2020-01-01T00:00:00Z"
+        self.fake.state.mode = "ready"
+        self.client.__enter__()
+        self.assertIn("in time", self.until(build, "failed", "in_progress")["error"])
+        self.assertEqual(self.sent, [])
 
     def test_two_builds_take_turns(self):
         self.fake = fake.make_app(delay=0.05)

@@ -25,6 +25,7 @@ log = logging.getLogger("builds")
 API = "https://api.github.com"
 POLL_SECONDS = 30
 TIMEOUT = dt.timedelta(hours=3)
+NO_RUN = dt.timedelta(minutes=15)  # how long GitHub may take to list a new run
 UNLOCK_POLL = 3  # seconds between looks at a locked vault
 MAX_MISSES = 10  # failed polls in a row (about 5 minutes) before a build is marked failed
 PLAIN_FILES = {".txt", ".log", ".md", ".json", ".xml", ".html", ".plist", ".yml", ".yaml", ".csv", ".sha256"}
@@ -93,18 +94,20 @@ async def start_build(bundle_id: str, inputs: dict, base: str = "", acquire: boo
     }
     try:
         wants = appstore.chosen(clean_inputs)
-        if wants:
+        links = {k: v for k, v in (links or {}).items() if k in wants and uploads.usable(v)}
+        locked = False
+        if wants.keys() - links.keys():
             if not appstore.configured():
                 raise BuildError("The App Store container isn't set up. Use your own .ipa or link instead.")
             if not uploads.reachable_from_internet(base):
                 raise BuildError(f"GitHub can't reach {base or 'this server'} to download the app. Set PUBLIC_URL to your public address.")
-            bundle = appstore.bundle_for(app)
             vault = await appstore.status()
             if vault["state"] not in ("ready", "locked"):
                 raise BuildError(vault["message"])
             locked = vault["state"] == "locked"
-            build.update(status="locked" if locked else "getting", waited=locked, base=base, acquire=acquire, bundle=bundle,
-                         links={k: v for k, v in (links or {}).items() if k in wants})
+        if wants:
+            build.update(status="locked" if locked else "getting", waited=locked, base=base, acquire=acquire,
+                         bundle=appstore.bundle_for(app), links=links)
     except appstore.AppStoreError as e:
         raise BuildError(str(e)) from None
     if not wants:
@@ -123,18 +126,19 @@ async def _get_apps(build: dict) -> None:
     if build["bundleIdentifier"] not in store.data["apps"]:
         raise BuildError("This app was removed.")
     bundle = build["bundle"]     # as it was when you started it, even if the app's settings change meanwhile
-    give_up = dt.datetime.now(dt.timezone.utc) + TIMEOUT
+    links = build.setdefault("links", {})     # a restored backup has none
+    give_up = _parse(build["started"]) + TIMEOUT
     for name, version_id in appstore.chosen(build["inputs"]).items():
         misses = 0
-        while not uploads.usable(build["links"].get(name, "")):
+        while not uploads.usable(links.get(name, "")):
+            if build["status"] == "locked" and dt.datetime.now(dt.timezone.utc) > give_up:
+                raise BuildError("The App Store vault wasn't unlocked in time.")
             vault = await appstore.status()
             waiting = build["status"] == "locked"
             misses = misses + 1 if vault["state"] == "unreachable" else 0
             if vault["state"] == "locked" or (waiting and 0 < misses < MAX_MISSES):   # it may be restarting
                 if not waiting:
                     _set(build, status="locked", waited=True)
-                if dt.datetime.now(dt.timezone.utc) > give_up:
-                    raise BuildError("The App Store vault wasn't unlocked in time.")
                 await asyncio.sleep(UNLOCK_POLL)
                 continue
             if vault["state"] != "ready":
@@ -142,13 +146,14 @@ async def _get_apps(build: dict) -> None:
             if build["status"] != "getting":
                 _set(build, status="getting")
             try:
-                link, version = await appstore.fetch(bundle, version_id, bool(build.get("acquire")), build["base"])
+                link, version = await appstore.fetch(bundle, version_id, bool(build.get("acquire")), build["base"],
+                                                     build.get("remote"), lambda remote: _set(build, remote=remote))
             except appstore.AppStoreError as e:
                 if e.code == "locked":     # it locked itself just then
                     continue
                 raise
-            build["links"][name] = link
-            _set(build, got=version)
+            links[name] = link
+            _set(build, got=version, remote=None)
 
 
 async def _dispatch(build: dict) -> None:
@@ -167,12 +172,23 @@ async def _dispatch(build: dict) -> None:
             pass
         # Saved before asking, so a restart looks for this run and never starts a second one.
         _set(build, pending=False, status="starting", after_run_id=after_run_id, dispatched=now_iso())
-        r = await c.post(f"{API}/repos/{fork}/actions/workflows/{wf}/dispatches",
-                         json={"ref": build["ref"], "inputs": {**build["inputs"], **build.get("links", {})},
-                               "return_run_details": True})
-    if r.status_code == 422:
-        raise BuildError(f"GitHub refused the inputs or branch: {r.json().get('message', r.text[:200])}")
+        try:
+            r = await c.post(f"{API}/repos/{fork}/actions/workflows/{wf}/dispatches",
+                             json={"ref": build["ref"], "inputs": {**build["inputs"], **build.get("links", {})},
+                                   "return_run_details": True})
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            _set(build, pending=True)     # GitHub never heard of it
+            raise
+        except httpx.TransportError as e:
+            r = None
+            log.warning("build %s: no answer from GitHub (%s), looking for its run", build["id"], type(e).__name__)
+    if r is None or r.status_code >= 500:    # it may have started all the same, so look before anything starts another
+        _set(build, status="queued")
+        return
     if r.status_code not in (200, 204):
+        _set(build, pending=True)
+        if r.status_code == 422:
+            raise BuildError(f"GitHub refused the inputs or branch: {r.json().get('message', r.text[:200])}")
         raise BuildError(friendly(httpx.HTTPStatusError("", request=r.request, response=r)))
 
     # With return_run_details, GitHub answers with the new run's ID (200). A 204 with
@@ -219,8 +235,12 @@ async def cancel_build(build_id: str) -> dict:
         task.cancel()
         await asyncio.wait([task], timeout=15)     # lets a download in progress be stopped too
     if build["run_id"]:
-        async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
-            r = await c.post(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}/cancel")
+        try:
+            async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
+                r = await c.post(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}/cancel")
+        except httpx.HTTPError as e:
+            watch(build)
+            raise BuildError("GitHub didn't cancel the run: " + friendly(e)) from None
         # 409: the run has already finished (for example, cancelled on GitHub).
         if r.status_code not in (202, 409):
             watch(build)   # couldn't cancel it, so keep following it
@@ -255,10 +275,11 @@ def _sent(build: dict) -> dt.datetime:
 
 
 async def _find_run(c: httpx.AsyncClient, build: dict) -> dict | None:
-    claimed = {b["run_id"] for b in store.data["builds"] if b["run_id"]}
     r = await c.get(f"{API}/repos/{build['fork']}/actions/workflows/{build['workflow']}/runs",
                     params={"event": "workflow_dispatch", "per_page": 10})
     r.raise_for_status()
+    # read after asking, and the caller saves the match right away, so two builds never take the same run
+    claimed = {b["run_id"] for b in store.data["builds"] if b["run_id"]}
     after = build.get("after_run_id")
     # Without a run ID from before the dispatch, match by time, allowing for the
     # server's clock running a couple of minutes ahead of GitHub's.
@@ -281,26 +302,30 @@ async def _watch(build: dict):
         async with httpx.AsyncClient(timeout=60, headers=gh_headers(), follow_redirects=True) as c:
             misses = 0
             while _sent(build) + TIMEOUT > dt.datetime.now(dt.timezone.utc):
-                if not build["run_id"]:
-                    run = await _find_run(c, build)
-                    if run:
-                        _set(build, run_id=run["id"], run_url=run["html_url"], status=run["status"])
-                else:
-                    try:
+                try:
+                    if build["run_id"]:
                         r = await c.get(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}")
                         r.raise_for_status()
                         run = r.json()
-                        misses = 0
-                    except (httpx.HTTPStatusError, httpx.TransportError) as e:
-                        # A run GitHub just created can 404 for a moment, and GitHub has
-                        # brief outages. Only a bad token, or errors that last, end the watch.
-                        code = getattr(getattr(e, "response", None), "status_code", None)
-                        misses += 1
-                        if code in (401, 403) or misses >= MAX_MISSES:
-                            raise
-                        log.warning("build %s: polling run %s failed (%s), retrying", build["id"], build["run_id"], code or e)
-                        await asyncio.sleep(POLL_SECONDS)
-                        continue
+                    else:
+                        run = await _find_run(c, build)
+                    misses = 0
+                except (httpx.HTTPStatusError, httpx.TransportError) as e:
+                    # A run GitHub just created can 404 for a moment, and GitHub has
+                    # brief outages. Only a bad token, or errors that last, end the watch.
+                    code = getattr(getattr(e, "response", None), "status_code", None)
+                    misses += 1
+                    if code in (401, 403) or misses >= MAX_MISSES:
+                        raise
+                    log.warning("build %s: polling run %s failed (%s), retrying", build["id"], build["run_id"], code or type(e).__name__)
+                    await asyncio.sleep(POLL_SECONDS)
+                    continue
+                if not build["run_id"]:
+                    if run:
+                        _set(build, run_id=run["id"], run_url=run["html_url"], status=run["status"])
+                    elif _sent(build) + NO_RUN < dt.datetime.now(dt.timezone.utc):
+                        raise BuildError("GitHub never listed a run for this build. Check its Actions page before you try again.")
+                else:
                     if run["status"] != "completed":
                         if run["status"] != build["status"]:
                             _set(build, status=run["status"])
