@@ -502,6 +502,7 @@ async def appstore_unlock(request: Request):
         await appstore.unlock(passphrase)
     except appstore.AppStoreError as e:
         raise HTTPException(409, str(e))   # never 401: the dashboard would sign you out
+    builds.vault_unlocked()
     return {"ok": True}
 
 

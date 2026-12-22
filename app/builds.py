@@ -166,6 +166,13 @@ async def _get_apps(build: dict) -> None:
             _set(build, got=version, remote=None)
 
 
+def vault_unlocked() -> None:
+    """Move waiting builds on at once, so the dashboard doesn't offer Unlock until their next look at the vault."""
+    for b in store.data["builds"]:
+        if b["status"] == "locked":
+            _set(b, status="getting", vault="unlocked")
+
+
 async def _dispatch(build: dict) -> None:
     """Start the workflow run."""
     fork, wf = build["fork"], build["workflow"]
