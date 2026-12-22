@@ -27,7 +27,8 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.fail_import = False
         self.fail_delete = False
         self.missing = False
-        self.damaged = False
+        self.damaged = None
+        self.second_name = "app-b"
         self.run_path = "/repos/owner/builds/actions/runs/42"
         self.artifact_path = "/repos/owner/builds/actions/artifacts"
 
@@ -59,17 +60,21 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
                 })
             self.assertEqual(request.url.params["page"], "2")
             return httpx.Response(200, json={"artifacts": [
-                self.artifact(2, "app-b"), self.artifact(3, "package-deb"),
+                self.artifact(2, self.second_name), self.artifact(3, "package-deb"),
                 self.artifact(4, "expired", expired=True),
             ]})
         self.assertIn(path, (f"{self.artifact_path}/1/zip", f"{self.artifact_path}/2/zip"))
         id_ = path.split("/")[-2]
         if self.damaged and id_ == "2":
-            return httpx.Response(200, content=b"cut off")
+            return self.damaged
+        return httpx.Response(200, content=self.zip({f"{id_}.ipa": self.zip({"Payload/A.app/Info.plist": b"x"})}))
+
+    def zip(self, files):
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as z:
-            z.writestr(f"{id_}.ipa", b"mock IPA")
-        return httpx.Response(200, content=archive.getvalue())
+            for name, data in files.items():
+                z.writestr(name, data)
+        return archive.getvalue()
 
     async def ingest(self, path: Path, name, *, origin):
         self.events.append(f"import {name}")
@@ -101,16 +106,42 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("second IPA", self.build["error"])
 
     async def test_damaged_artifact_fails_the_import_and_deletes_nothing(self):
-        self.damaged = True
-        with self.assertLogs("builds", level="ERROR"):
+        ipa = self.zip({"Payload/A.app/Info.plist": b"x", "Payload/A.app/res": b"RESOURCE"})
+        bad = ipa.replace(b"RESOURCE", b"RESOURCF")
+        for name, content in (("app-b", b"cut off"), ("app-b", self.zip({"2.ipa": bad})), ("app-b.ipa", bad),
+                              ("report.log", self.zip({"x.zip": b"cut off"}))):
+            with self.subTest(name, content=content[:20]):
+                self.events.clear()
+                self.build["status"] = "in_progress"
+                self.second_name, self.damaged = name, httpx.Response(200, content=content)
+                with self.assertLogs("builds", level="ERROR"):
+                    await self.watch_build()
+                self.assertEqual(self.events, ["import 1.ipa"])
+                self.assertEqual(self.build["status"], "failed")
+                self.assertIn(name, self.build["error"])
+
+    async def test_debug_ipa_is_imported_and_plain_file_is_skipped(self):
+        self.second_name = "app-debug.ipa"
+        await self.watch_build()
+        self.assertIn("import 2.ipa", self.events)
+        self.events.clear()
+        self.build["status"] = "in_progress"
+        self.second_name, self.damaged = "log.txt", httpx.Response(200, content=b"all good")
+        await self.watch_build()
+        self.assertEqual(self.events, ["import 1.ipa", "delete 1", "delete 2", "delete 3"])
+
+    async def test_signed_link_stays_out_of_the_log(self):
+        self.damaged = httpx.Response(503, request=httpx.Request("GET", "https://x/?sig=SIGNED"))
+        with self.assertLogs("builds", level="ERROR") as logs:
             await self.watch_build()
-        self.assertEqual(self.events, ["import 1.ipa"])
-        self.assertEqual(self.build["status"], "failed")
-        self.assertIn("app-b", self.build["error"])
+        self.assertNotIn("/2/zip", "".join(logs.output))
+        self.assertIn("503", self.build["error"])
 
     async def test_guessed_run_is_published_but_never_cleaned_up(self):
         self.build["run_confirmed"] = False
-        await self.watch_build()
+        with patch.object(builds.uploads, "remove_linked") as remove:
+            await self.watch_build()
+        remove.assert_not_called()
         self.assertEqual(self.events, ["import 1.ipa", "import 2.ipa"])
         self.assertEqual(self.build["status"], "done")
         self.assertIn("left there", self.build["cleanup_error"])

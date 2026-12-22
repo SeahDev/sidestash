@@ -118,6 +118,7 @@ class CheckTests(Base):
             "value": meta({"odd": "me@example.com"}), "id in a list": meta({"odd": [1, DSID]}), "id in text": {"blob": b"x%d" % DSID},
             "utf-16": {"blob": "x Me@Example.com".encode("utf-16")}, "utf-16 id": {"blob": str(DSID).encode("utf-16-be")},
             "repeated key": {"iTunesMetadata.plist": plistlib.dumps({"a": 1, "b": 2}).replace(b"<key>b<", b"<key>a<")},
+            "key name": meta({"me@example.com": 1}), "folder with data": {"Payload/x/": b"me@example.com"},
             "file name": {"me@example.com.txt": b""}, "data value": meta({"odd": b"me@example.com"}), "truncated": {"A": self.macho(1)[:40]},
         }.items():
             with self.subTest(name), self.assertRaises(CheckError): check(self.ipa(**files), self.EMAIL | {str(DSID).encode()})
@@ -197,6 +198,34 @@ class ServiceTests(Base):
             self.assertEqual((s.home / ".ipatool/account").read_text(), "a")
             self.assertEqual(s.vault.exists and list(s.backup.iterdir()), [])
         s.lock(); s.unlock(PASS); self.assertEqual((s.home / ".ipatool/account").read_text(), "a")
+
+    def test_cut_off_session_is_not_kept(self):
+        s = self.ready(); whole = b"a.b.c.d." + b"x" * 22; (s.home / ".ipatool/account").write_bytes(whole)
+        for name, bad in (("cookies", '[{"Name": "mz'), ("account", "a.b.c.d.xx")):
+            def cut(args, home, timeout, cancel): (home / ".ipatool" / name).write_text(bad); return {}
+            with mock.patch.object(tools, "ipatool", cut): self.finish(s, s.fetch("a.b", None, False))
+            self.assertEqual((s.home / ".ipatool/account").read_bytes(), whole); json.loads((s.home / ".ipatool/cookies").read_text())
+
+    def test_lock_and_forget_clear_every_folder(self):
+        for close in ("lock", "forget"):
+            s = Service(self.data, self.run_dir)
+            s.unlock(PASS) if s.vault.exists else s.setup(PASS)
+            for d in (s.backup, s.login_home, s.work): (d / "left").mkdir(); (d / "left/secret").write_text("x")
+            getattr(s, close)()
+            for d in (s.home, s.backup, s.login_home, s.work): self.assertEqual(list(d.iterdir()), [])
+        s.setup(PASS); real = service_mod.empty
+        def stuck(d):
+            if d == s.backup: raise PermissionError
+            real(d)
+        (s.login_home / "x").write_text("x")
+        with mock.patch.object(service_mod, "empty", stuck), self.assertRaisesRegex(VaultError, "couldn't be deleted"): s.forget()
+        self.assertEqual(s.state(), "no_vault"); self.assertEqual(list(s.login_home.iterdir()), []); self.assertFalse(s.slot.locked())
+
+    def test_failed_backup_leaves_no_copy(self):
+        s = self.ready()
+        def half(src, dst, **kw): dst.mkdir(); (dst / "cookies").write_text("secret"); raise OSError
+        with mock.patch.object(service_mod.shutil, "copytree", half): job = self.finish(s, s.fetch("a.b", None, False))
+        self.assertEqual(job["state"], "failed"); self.assertEqual(list(s.backup.iterdir()), []); self.assertEqual(s.state(), "ready")
 
     def test_errors_never_keep_the_slot(self):
         s = self.ready(); s.login_begin()

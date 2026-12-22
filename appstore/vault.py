@@ -60,8 +60,15 @@ def write_private(path: Path, data: bytes) -> None:
 
 
 def empty(folder: Path) -> None:
-    for p in folder.iterdir() if folder.is_dir() else ():
-        shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+    """Delete what's inside. One stubborn file doesn't save the others, but is reported."""
+    error = None
+    for p in list(folder.iterdir()) if folder.is_dir() else ():
+        try:
+            shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+        except OSError as e:
+            error = e
+    if error:
+        raise error
 
 
 class Vault:
@@ -148,6 +155,8 @@ class Vault:
         empty(self.folder)
 
     def forget(self) -> None:
-        self.lock()
-        self.path.unlink(missing_ok=True)
-        self.path.with_suffix(".tmp").unlink(missing_ok=True)
+        try:
+            self.lock()
+        finally:
+            self.path.unlink(missing_ok=True)
+            self.path.with_suffix(".tmp").unlink(missing_ok=True)

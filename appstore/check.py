@@ -125,11 +125,9 @@ def check(path, account: set[bytes]) -> None:
             for m in _metadata(z):
                 for k, v in _walk(m):
                     raw = v if isinstance(v, bytes) else str(v).encode()
-                    if _is_account_key(k) or raw.lower() in account or leaks(raw):
+                    if _is_account_key(k) or k.lower().encode() in account or leaks(k.encode()) or raw.lower() in account or leaks(raw):
                         raise CheckError("account fields left")
-            for info in z.infolist():
-                if info.is_dir():
-                    continue
+            for info in z.infolist():   # folders too: an entry marked as one can still hold data
                 if _member_encrypted(z, info):
                     raise CheckError("still encrypted")
                 tail = b""

@@ -36,7 +36,7 @@ BUSY_TRIES = 10                  # the companion may still be letting go of the 
 LOST_TRIES = 15                  # polls in a row that may fail before giving up
 BUNDLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,154}")
 VERSION = re.compile(r"[0-9]{1,20}")
-EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
+EMAIL = re.compile(r"[\w.+-]@[\w-]+\.\w")   # one character before the @: a longer match gets slow on long text
 ACCOUNT_KEYS = ("appleid", "username", "personid", "purchaserid", "dsid", "familyid", "accountinfo", "accountid")
 
 MESSAGES = {
@@ -268,6 +268,7 @@ def _account_keys(value):
             key = str(k).lower().replace("-", "").replace("_", "")
             if key.endswith(ACCOUNT_KEYS):
                 yield k
+            yield from _account_keys(str(k))
             yield from _account_keys(v)
     elif isinstance(value, list):
         for v in value:
@@ -283,7 +284,7 @@ def verify(path: Path, bundle: str) -> dict:
         with zipfile.ZipFile(path) as z:
             for info in z.infolist():
                 parts = info.filename.lower().split("/")
-                if "sc_info" in parts:
+                if "sc_info" in parts or (info.is_dir() and info.file_size):   # a folder can't hold data itself
                     raise AppStoreError("account_data_found")
                 if parts[-1] == "itunesmetadata.plist" and any(
                         _account_keys(plistlib.loads(z.read(info), dict_type=_Once))):

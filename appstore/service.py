@@ -141,8 +141,7 @@ class Service:
         self.cancel.set()      # stops a running job, which lets go of the slot
         self._take(30)
         try:
-            self.vault.lock()
-            self._drop_job()
+            self._wipe(self.vault.lock)
         finally:
             self.slot.release()
 
@@ -150,10 +149,23 @@ class Service:
         self.cancel.set()
         self._take(30)
         try:
-            self.vault.forget()
-            self._drop_job()
+            self._wipe(self.vault.forget)
         finally:
             self.slot.release()
+
+    def _wipe(self, close) -> None:
+        """Close the vault and clear every folder a secret or an app could be left in."""
+        with self.job_lock:
+            self.job = None
+        failed = False
+        for step in (close, *(lambda d=d: empty(d) for d in (self.login_home, self.backup, self.work))):
+            try:
+                step()
+            except OSError as e:
+                log.error("couldn't clear everything (%s)", type(e).__name__)
+                failed = True
+        if failed:
+            raise VaultError("The vault is closed, but some unlocked files couldn't be deleted. Restart the container to clear them.")
 
     def import_model(self, data: bytes) -> None:
         self._preempt()
@@ -192,7 +204,10 @@ class Service:
                                 ignore=shutil.ignore_patterns("cookies", "account"))
             return str(self.login_home)
         except BaseException:
-            self.slot.release()
+            try:
+                empty(self.login_home)
+            finally:
+                self.slot.release()
             raise
 
     def login_end(self, ok: bool) -> str:
@@ -229,7 +244,11 @@ class Service:
         worked and left a whole session; otherwise the one from before is put back."""
         live, old = self.home / ".ipatool", self.backup / ".ipatool"
         empty(self.backup)
-        shutil.copytree(live, old)
+        try:
+            shutil.copytree(live, old)
+        except BaseException:
+            shutil.rmtree(old, ignore_errors=True)
+            raise
         try:
             result = tools.ipatool(args, self.home, timeout, self.cancel)
             if not self._whole(live, old):
@@ -247,8 +266,25 @@ class Service:
 
     @staticmethod
     def _whole(live: Path, old: Path) -> bool:
-        size = lambda p: p.stat().st_size if p.is_file() else 0
-        return size(live / "account") > 0 and (size(live / "cookies") > 0 or not size(old / "cookies"))
+        """Whether neither file was cut short, going by the shape each had before."""
+        read = lambda p: p.read_bytes().strip() if p.is_file() else b""
+
+        def sealed(data: bytes) -> bool:   # five parts, the last a 16-byte checksum (compact JWE)
+            parts = data.split(b".")
+            return len(parts) == 5 and len(parts[4]) == 22
+
+        def readable(data: bytes) -> bool:
+            try:
+                json.loads(data)
+                return True
+            except ValueError:
+                return False
+
+        for name, shape in (("account", sealed), ("cookies", readable)):
+            new, before = read(live / name), read(old / name)
+            if (before and not new) or (shape(before) and not shape(new)):
+                return False
+        return True
 
     def versions(self, bundle: str, before: str | None) -> dict:
         """What's known so far of one page, newest first. Looks up the rest in the background."""
@@ -307,6 +343,10 @@ class Service:
         try:
             self._need_ready()
             self._drop_job()
+            try:
+                empty(self.work)   # anything an earlier clean-up couldn't delete
+            except OSError as e:
+                log.warning("couldn't delete an old download (%s)", type(e).__name__)
             meta = self._meta()
             if meta.get("login_user") and meta.get("model_user") and meta["login_user"] != meta["model_user"]:
                 raise ToolError("model_mismatch")

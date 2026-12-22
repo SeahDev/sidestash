@@ -221,13 +221,20 @@ class AppStoreTests(unittest.TestCase):
         path = store_mod.TMP_DIR / "meta.ipa"
         self.addCleanup(path.unlink)
         good = plistlib.dumps({"a": 1, "b": 2})
-        for meta in (good.replace(b"<key>b<", b"<key>a<"), plistlib.dumps({"x": ["me@example.com"]})):
-            path.write_bytes(fake.fake_ipa("a.b", "1", {"iTunesMetadata.plist": meta}))
+        for meta in (good.replace(b"<key>b<", b"<key>a<"), plistlib.dumps({"x": ["me@example.com"]}),
+                     plistlib.dumps({"me@example.com": 1}), None):
+            path.write_bytes(fake.fake_ipa("a.b", "1", {"iTunesMetadata.plist": meta} if meta else {"Payload/x/": b"data"}))
             with self.assertRaises(appstore.AppStoreError) as error:
                 appstore.verify(path, "a.b")
             self.assertEqual(error.exception.code, "account_data_found")
         path.write_bytes(fake.fake_ipa("a.b", "1", {"iTunesMetadata.plist": good}))
         appstore.verify(path, "a.b")
+
+    def test_long_metadata_is_searched_quickly(self):
+        for text in ("a" * 2_000_000, "a@" * 1_000_000, "a@" + "b" * 2_000_000):
+            began = time.monotonic()
+            self.assertEqual(list(appstore._account_keys(text)), [])
+            self.assertLess(time.monotonic() - began, 1)
 
     def test_leftover_that_cannot_be_deleted_does_not_stop_startup(self):
         (store_mod.TMP_DIR / "appstore-x.part").mkdir()

@@ -2,8 +2,10 @@
 import asyncio
 import datetime as dt
 import logging
+import re
 import shutil
 import zipfile
+import zlib
 from pathlib import Path
 
 import httpx
@@ -20,6 +22,8 @@ POLL_SECONDS = 30
 TIMEOUT = dt.timedelta(hours=3)
 MAX_MISSES = 10  # failed polls in a row (about 5 minutes) before a build is marked failed
 PLAIN_FILES = {".txt", ".log", ".md", ".json", ".xml", ".html", ".plist", ".yml", ".yaml", ".csv", ".sha256"}
+DEB = re.compile(r"(?<![a-z])debs?(?![a-z])")   # "package-deb", but not "app-debug.ipa"
+DAMAGED = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError)   # what zipfile raises for one
 _tasks: dict[str, asyncio.Task] = {}
 
 
@@ -226,7 +230,10 @@ async def _watch(build: dict):
                 await asyncio.sleep(POLL_SECONDS)
             _set(build, status="failed", error="Gave up waiting after 3 hours.")
     except Exception as e:
-        log.exception("build watcher failed")
+        if isinstance(e, httpx.HTTPError):   # its text and traceback can quote a signed download link
+            log.error("build watcher failed: %s", friendly(e))
+        else:
+            log.exception("build watcher failed")
         _set(build, status="failed", error=friendly(e))
 
 
@@ -247,7 +254,7 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
 
     imported, seen = [], []
     for art in artifacts:
-        if "deb" in art["name"].lower():
+        if DEB.search(art["name"].lower()) and not art["name"].lower().endswith((".ipa", ".tipa")):
             continue
         zpath = TMP_DIR / f"artifact-{art['id']}.zip"
         async with c.stream("GET", art["archive_download_url"]) as resp:
@@ -259,11 +266,13 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
                     f.write(chunk)
         try:
             found, names = await asyncio.to_thread(_extract_ipas, zpath, art["name"])
-        except zipfile.BadZipFile:
+        except DAMAGED:
             # An unzipped upload keeps its file name, so a log.txt can be skipped. Anything
             # else should have opened: stop here, with every artifact still on GitHub.
-            if Path(art["name"]).suffix.lower() not in PLAIN_FILES:
-                raise BuildError(f"The artifact '{art['name']}' is damaged or didn't download fully. Try the import again.")
+            with open(zpath, "rb") as f:
+                looks_zipped = f.read(2) == b"PK"
+            if looks_zipped or Path(art["name"]).suffix.lower() not in PLAIN_FILES:
+                raise BuildError(f"The artifact '{art['name']}' is damaged or didn't download fully. Try the import again.") from None
             found, names = [], [f"{art['name']} (not a zip file)"]
         finally:
             zpath.unlink(missing_ok=True)
@@ -275,13 +284,13 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
     if not imported:
         listing = ", ".join(seen[:6]) + (" …" if len(seen) > 6 else "")
         raise BuildError(f"Artifacts downloaded, but none contained an .ipa. They held: {listing or 'nothing'}.")
-    # The decrypted IPA it was built from isn't needed any more.
-    uploads.remove_linked((build.get("inputs") or {}).values())
     # Save publication before removing any of the files needed to retry it.
     _set(build, status="done", imported=imported, cleanup_error=None)
     if not build.get("run_confirmed"):
         _set(build, cleanup_error="GitHub didn't confirm which run was this build's, so its files were left there. They expire on their own.")
         return
+    # The decrypted IPA it was built from isn't needed any more.
+    uploads.remove_linked((build.get("inputs") or {}).values())
     cleanup_failed = False
     for art in artifacts:
         try:
@@ -316,6 +325,13 @@ def _copy_member(z: zipfile.ZipFile, name: str) -> Path:
     return target
 
 
+def _check_ipa(path: Path) -> None:
+    """Read the whole IPA, so a damaged file inside it is noticed before it's published."""
+    with zipfile.ZipFile(path) as z:
+        if z.testzip():
+            raise zipfile.BadZipFile("damaged file inside")
+
+
 def _extract_ipas(zpath: Path, artifact_name: str, depth: int = 0) -> tuple[list[tuple[Path, str]], list[str]]:
     """Find IPAs in a downloaded artifact. Returns (ipas, names of everything inside)."""
     out = []
@@ -324,6 +340,7 @@ def _extract_ipas(zpath: Path, artifact_name: str, depth: int = 0) -> tuple[list
             names = [n for n in z.namelist() if not n.endswith("/")]
             # upload-artifact with `archive: false` serves the file itself, and an IPA is a zip.
             if any(INFO_RE.match(n) for n in names):
+                _check_ipa(zpath)
                 target = TMP_DIR / f"{new_id()}.ipa"
                 shutil.copyfile(zpath, target)
                 return [(target, _ipa_name(artifact_name))], [artifact_name]
@@ -331,6 +348,7 @@ def _extract_ipas(zpath: Path, artifact_name: str, depth: int = 0) -> tuple[list
                 low = name.lower()
                 if low.endswith((".ipa", ".tipa")):
                     out.append((_copy_member(z, name), _ipa_name(name)))
+                    _check_ipa(out[-1][0])
                 elif low.endswith(".zip") and depth == 0:
                     inner = _copy_member(z, name)
                     try:
