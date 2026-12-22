@@ -207,7 +207,7 @@ async def sync_fork(app: dict) -> dict:
                 else:
                     raise _sync_error(m, fork, ref)
         # The workflow may have changed: have the dashboard read its inputs again.
-        cfg.pop("schema", None)
+        (app.get("build") or {}).pop("schema", None)
         await check_app(c, app)
     store.save()
     return {"steps": steps, "upstream": app["upstream"]}
