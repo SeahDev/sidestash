@@ -98,12 +98,12 @@ async def start_build(bundle_id: str, inputs: dict, base: str = "", acquire: boo
                 raise BuildError("The App Store container isn't set up. Use your own .ipa or link instead.")
             if not uploads.reachable_from_internet(base):
                 raise BuildError(f"GitHub can't reach {base or 'this server'} to download the app. Set PUBLIC_URL to your public address.")
-            appstore.bundle_for(app)
+            bundle = appstore.bundle_for(app)
             vault = await appstore.status()
             if vault["state"] not in ("ready", "locked"):
                 raise BuildError(vault["message"])
             locked = vault["state"] == "locked"
-            build.update(status="locked" if locked else "getting", waited=locked, base=base, acquire=acquire,
+            build.update(status="locked" if locked else "getting", waited=locked, base=base, acquire=acquire, bundle=bundle,
                          links={k: v for k, v in (links or {}).items() if k in wants})
     except appstore.AppStoreError as e:
         raise BuildError(str(e)) from None
@@ -120,10 +120,9 @@ async def start_build(bundle_id: str, inputs: dict, base: str = "", acquire: boo
 
 async def _get_apps(build: dict) -> None:
     """Get each App Store app the build asks for, waiting for the vault if it's locked."""
-    app = store.data["apps"].get(build["bundleIdentifier"])
-    if not app:
+    if build["bundleIdentifier"] not in store.data["apps"]:
         raise BuildError("This app was removed.")
-    bundle = appstore.bundle_for(app)
+    bundle = build["bundle"]     # as it was when you started it, even if the app's settings change meanwhile
     give_up = dt.datetime.now(dt.timezone.utc) + TIMEOUT
     for name, version_id in appstore.chosen(build["inputs"]).items():
         misses = 0
@@ -197,9 +196,11 @@ async def retry_build(build_id: str, base: str = "", acquire: bool = False) -> d
     inputs = old.get("inputs") or {}
     try:
         uploads.check_links(inputs.values())
-    except LookupError as e:
+        app = store.data["apps"].get(old["bundleIdentifier"]) or {}
+        same = old.get("bundle") and old["bundle"] == appstore.bundle_for(app)
+    except (LookupError, appstore.AppStoreError) as e:
         raise BuildError(str(e))
-    return await start_build(old["bundleIdentifier"], inputs, base, acquire, old.get("links"))
+    return await start_build(old["bundleIdentifier"], inputs, base, acquire, old.get("links") if same else None)
 
 
 async def cancel_build(build_id: str) -> dict:

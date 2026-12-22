@@ -285,6 +285,31 @@ class AppStoreTests(unittest.TestCase):
         self.assertNotEqual(self.sent[1]["ipa_url"], self.sent[2]["ipa_url"])
         self.assertEqual(self.fake.state.log.count("POST /fetch"), 2)
 
+    def test_private_link_stays_on_the_server(self):
+        self.run = ("completed", "failure")
+        build = self.until(self.start(), "failed")
+        token = self.sent[0]["ipa_url"].split("/base/")[1].split("/")[0]
+        self.call("GET", "/api/state")
+        self.call("POST", f"/api/builds/{build['id']}/retry")
+        self.until(self.call("POST", f"/api/builds/{build['id']}/rerun").json()["id"], "failed")
+        self.assertNotIn(token, "".join(self.replies + self.log.lines))
+
+    def test_changed_settings_do_not_change_a_waiting_build(self):
+        self.fake.state.mode = "locked"
+        build = self.start()
+        app_ = store_mod.store.data["apps"]["com.example.tweak"]
+        app_["appstore_bundle_id"] = "com.example.swapped"
+        self.fake.state.mode = "ready"
+        self.until(build, "in_progress")
+        self.assertEqual(self.fake.state.last["bundle_id"], self.BUNDLE)
+
+    def test_try_again_after_changing_the_app_gets_the_new_one(self):
+        self.run = ("completed", "failure")
+        build = self.until(self.start(), "failed")
+        store_mod.store.data["apps"]["com.example.tweak"]["appstore_bundle_id"] = "com.example.swapped"
+        self.until(self.call("POST", f"/api/builds/{build['id']}/rerun").json()["id"], "failed")
+        self.assertEqual(self.fake.state.last["bundle_id"], "com.example.swapped")
+
     def test_two_builds_take_turns(self):
         self.fake = fake.make_app(delay=0.05)
         with patch.object(appstore, "TRANSPORT", httpx.ASGITransport(self.fake)):

@@ -372,7 +372,10 @@ def state(request: Request):
             upstream.mark_newer(rel, a["bundleIdentifier"])
         if a.get("upstream"):
             a["upstream"]["fork"] = upstream.current_fork(a)
-    for u in data.get("uploads", []):
+    # apps from the App Store are for the build that asked, so their links stay on the server
+    private = {link for b in data["builds"] for link in (b.pop("links", None) or {}).values()}
+    data["uploads"] = [u for u in data.get("uploads", []) if not any(f"/{u['token']}/" in link for link in private)]
+    for u in data["uploads"]:
         u["url"] = uploads.link(base, u)
     return data
 
@@ -762,13 +765,17 @@ async def load_workflow(bundle_id: str):
     return cfg["schema"]
 
 
+def _public(build: dict) -> dict:
+    return {k: v for k, v in build.items() if k != "links"}
+
+
 @app.post("/api/apps/{bundle_id}/build", dependencies=[admin])
 async def start_build(bundle_id: str, request: Request):
     inputs = (await request.json()).get("inputs") or {}
     if appstore.wanted(inputs):
         require_dashboard(request)
     try:
-        return await builds.start_build(bundle_id, inputs, base_url(request))
+        return _public(await builds.start_build(bundle_id, inputs, base_url(request)))
     except builds.BuildError as e:
         raise HTTPException(400, str(e))
 
@@ -779,7 +786,7 @@ async def rerun_build(build_id: str, request: Request, acquire: bool = False):
     if appstore.wanted((store.find_build(build_id) or {}).get("inputs") or {}):
         require_dashboard(request)
     try:
-        return await builds.retry_build(build_id, base_url(request), acquire)
+        return _public(await builds.retry_build(build_id, base_url(request), acquire))
     except builds.BuildError as e:
         raise HTTPException(400, str(e))
 
@@ -787,7 +794,7 @@ async def rerun_build(build_id: str, request: Request, acquire: bool = False):
 @app.post("/api/builds/{build_id}/cancel", dependencies=[admin])
 async def cancel_build(build_id: str):
     try:
-        return await builds.cancel_build(build_id)
+        return _public(await builds.cancel_build(build_id))
     except builds.BuildError as e:
         raise HTTPException(400, str(e))
 
@@ -808,4 +815,4 @@ async def retry_watch(build_id: str):
         b["dispatched"] = now_iso()  # restart the 3-hour watch window
     store.save()
     builds.watch(b)
-    return b
+    return _public(b)
