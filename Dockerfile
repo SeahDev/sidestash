@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 # PUID/PGID: the user the server runs as (Unraid's nobody:users by default).
 # FORWARDED_ALLOW_IPS: proxies trusted to report the visitor's address (used for sign-in throttling).
 #   Private addresses by default: a proxy or tunnel on your network. Never "*": visitors could then make one up.
