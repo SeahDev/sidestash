@@ -260,6 +260,18 @@ class AppStoreTests(unittest.TestCase):
         self.assertEqual(self.until(build, "in_progress", "failed")["status"], "in_progress")
         self.assertEqual(len(self.sent), 1)
 
+    def test_unlocking_moves_a_waiting_build_on_at_once(self):
+        self.fake.state.mode = "locked"
+        with patch.object(builds, "UNLOCK_POLL", 0.5):
+            build = self.start()
+            self.until(build, "locked")
+            time.sleep(0.05)
+            self.call("POST", "/api/appstore/unlock", json={"passphrase": fake.PASSPHRASE})
+            shown = next(b for b in self.call("GET", "/api/state").json()["builds"] if b["id"] == build)
+            self.assertEqual((shown["status"], shown["vault"]), ("getting", "unlocked"))
+            self.assertEqual(self.until(build, "in_progress", "failed")["status"], "in_progress")
+        self.assertEqual(len(self.sent), 1)
+
     def test_restart_resumes_a_waiting_build(self):
         self.fake.state.mode = "locked"
         build = self.start()
@@ -597,7 +609,7 @@ class AppStoreTests(unittest.TestCase):
 
     def test_upload_token_cannot_use_the_apple_account(self):
         script = TestClient(main.app, headers={"Authorization": "Bearer admin-token"})
-        self.assertEqual(script.get("/api/state").status_code, 200)
+        self.assertEqual(script.get("/api/state").status_code, 403)
         body = {"inputs": {"ipa_url": " appstore:latest"}}
         self.assertEqual(script.post("/api/apps/com.example.tweak/build", json=body).status_code, 403)
         self.assertEqual(self.fake.state.log, [])

@@ -1,7 +1,6 @@
 """The container's state: the vault, one slot for work, one fetched app at a time."""
 import json
 import logging
-import os
 import re
 import secrets
 import shutil

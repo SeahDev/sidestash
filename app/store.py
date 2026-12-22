@@ -1,12 +1,15 @@
 """Tiny JSON-file database. One writer (this process), atomic saves."""
+import asyncio
 import copy
 import json
+import logging
 import os
 import re
 import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import unquote
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 IPA_DIR = DATA_DIR / "ipas"
@@ -52,6 +55,33 @@ def new_id() -> str:
 
 def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def is_own(app: dict) -> bool:
+    """An app you made, not a modified App Store app."""
+    return app.get("kind") == "own"
+
+
+def repo_name(value) -> str:
+    """owner/name from what was typed, which may be the repo's whole address."""
+    return re.sub(r"^(https?://)?(www\.)?github\.com/", "", str(value or "").strip()).strip("/").removesuffix(".git")
+
+
+async def save_stream(chunks, path: Path) -> None:
+    """Write a download to disk without holding up other requests."""
+    with open(path, "wb") as f:
+        async for chunk in chunks:
+            await asyncio.to_thread(f.write, chunk)
+
+
+def clear_tmp() -> None:
+    """At startup: files left by an upload, build import or backup that a restart cut off."""
+    for pattern in ("*.part", "*.ipa", "artifact-*.zip", "backup-*.zip"):
+        for f in TMP_DIR.glob(pattern):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError as e:   # never worth keeping the source offline for
+                logging.warning("couldn't delete a leftover file (%s)", type(e).__name__)
 
 
 class Store:
@@ -103,7 +133,13 @@ class Store:
     def migrate(self):
         """Bring data saved by older versions up to date. Runs at startup."""
         self.data.setdefault("news", [])
-        changed = self._adopt_build_defaults()
+        changed = False
+        for app in self.data["apps"].values():     # whole GitHub addresses used to be saved as typed
+            for d, key in ((app, "github_repo"), (app.get("build") or {}, "fork_repo")):
+                if d.get(key) and d[key] != repo_name(d[key]):
+                    d[key] = repo_name(d[key])
+                    changed = True
+        changed = self._adopt_build_defaults() or changed
         for u in self.data.get("uploads", []):
             if "private" not in u:     # before the mark existed: apps from the App Store were named like this
                 name = f"{u.get('bundleIdentifier')}_{u.get('version')}.ipa"
@@ -154,6 +190,14 @@ class Store:
         cfg = app.get("build") or {}
         d = self.data.get("build_defaults") or {}
         return (cfg.get("fork_repo") or d.get("repo") or ""), (cfg.get("ref") or d.get("ref") or "main")
+
+    def drop_image(self, url: str | None) -> None:
+        """Delete an uploaded or copied image that was replaced or removed, unless something still uses it."""
+        name = (url or "").removeprefix("/icons/")
+        if url and url == f"/icons/{name}" and "/" not in name and url not in unquote(json.dumps(self.data)):
+            path = ICON_DIR / name
+            if path.is_file():
+                path.unlink(missing_ok=True)
 
     def versions_for(self, bundle_id: str):
         return [v for v in self.data["versions"] if v["bundleIdentifier"] == bundle_id]

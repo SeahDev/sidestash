@@ -1,12 +1,10 @@
 """Build the public AltStore source JSON."""
-import os
 import re
 import uuid
 from urllib.parse import quote
 
 from .news import for_source as news_for_source
-
-PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+from .store import is_own
 
 
 # The categories AltStore-format sources recognize (anything else shows as Other),
@@ -63,16 +61,23 @@ def screenshot_entry(url: str, mirror: dict | None = None, base: str = "") -> di
 def app_icon(app: dict) -> str:
     """The icon the source lists: the chosen one, else whichever of the others exists."""
     custom, ipa = app.get("iconURL", ""), app.get("ipa_icon", "")
-    store_icon = "" if app.get("kind") == "own" else (app.get("appstore") or {}).get("artworkUrl512", "")
+    store_icon = "" if is_own(app) else (app.get("appstore") or {}).get("artworkUrl512", "")
     order = {"custom": (custom, ipa, store_icon), "appstore": (store_icon, ipa, custom)}.get(
         app.get("icon_source") or "ipa", (ipa, store_icon, custom))
     return next((u for u in order if u), "")
 
 
+def version_tuple(s: str) -> tuple:
+    """A version number to compare; '454.1' and '454.1.0' are the same, as trailing zeros don't count."""
+    nums = [int(x) for x in re.findall(r"\d+", s or "")]
+    while nums and nums[-1] == 0:
+        nums.pop()
+    return tuple(nums)
+
+
 def version_key(v):
     """Newest version number first; upload date breaks ties (same base, newer tweak)."""
-    nums = tuple(int(x) for x in re.findall(r"\d+", v["version"]))
-    return (nums, v["date"])
+    return (version_tuple(v["version"]), v["date"])
 
 
 def default_description(app: dict, latest: dict) -> str:
@@ -80,7 +85,7 @@ def default_description(app: dict, latest: dict) -> str:
     lines = []
     if app.get("subtitle"):
         lines.append(app["subtitle"].rstrip(".") + ".")
-    base = "" if app.get("kind") == "own" else app.get("base_app_name")
+    base = "" if is_own(app) else app.get("base_app_name")
     by = f" by {app['developerName']}" if app.get("developerName") else ""
     if base:
         lines.append(f"A modified {base}{by}, built on {base} {latest['version']}.")
@@ -100,8 +105,7 @@ def published_apps(data: dict):
             yield app, versions
 
 
-def build_source(data: dict, base_url: str) -> dict:
-    base = PUBLIC_URL or base_url.rstrip("/")
+def build_source(data: dict, base: str) -> dict:
     src = data["source"]
     apps_out = []
     for app, versions in published_apps(data):
@@ -174,19 +178,15 @@ def build_source(data: dict, base_url: str) -> dict:
     }
 
 
-def build_playcover(data: dict, base_url: str, country: str = "us") -> dict:
+def build_playcover(data: dict, base: str, country: str = "us") -> dict:
     """Newest published version of each app, in the shape PlayCover's store reads."""
-    base = PUBLIC_URL or base_url.rstrip("/")
     src = data["source"]
-    out, seen = [], set()
+    out = []
     for app, versions in published_apps(data):
         bundle = app["bundleIdentifier"]
-        if bundle in seen:
-            continue
-        seen.add(bundle)
         latest = versions[0]
         # Only apps really on the App Store get a lookup: an empty result crashes the store view.
-        listed = app.get("kind") != "own" and app.get("appstore")
+        listed = not is_own(app) and app.get("appstore")
         entry = {
             "bundleID": bundle,
             "name": app["name"],

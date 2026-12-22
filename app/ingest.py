@@ -8,8 +8,8 @@ from pathlib import Path
 
 from . import enrich
 from .ipa import extract_icon, inspect_ipa, sha256_file
-from .source import version_key
-from .store import ICON_DIR, IPA_DIR, new_id, now_iso, store
+from .source import version_key, version_tuple
+from .store import ICON_DIR, IPA_DIR, is_own, new_id, now_iso, store
 
 
 def slug(s: str) -> str:
@@ -40,7 +40,7 @@ def tweak_version_from(filename: str) -> str:
 def refresh_ipa_icon(app: dict) -> bool:
     """Take the app's icon from its newest published version's .ipa. Returns True
     if it changed. Blocking (reads the .ipa): run it in a thread."""
-    mine = [v for v in store.data["versions"] if v["bundleIdentifier"] == app["bundleIdentifier"]]
+    mine = store.versions_for(app["bundleIdentifier"])
     published = [v for v in mine if v.get("published")] or mine
     if not published:
         return False
@@ -71,12 +71,8 @@ def backfill_ipa_icons() -> None:
             pass
 
 
-def is_own(app: dict) -> bool:
-    """An app you made, not a modified App Store app."""
-    return app.get("kind") == "own"
-
-
-async def refresh_appstore(app: dict) -> dict:
+async def refresh_appstore(app: dict) -> dict | None:
+    """Look the app up again; what was saved stays if there's no answer. Returns what appstore_lookup does."""
     info = await enrich.appstore_lookup(app.get("appstore_bundle_id") or app["bundleIdentifier"])
     if info:
         # Don't copy the App Store description into the app: store apps such as
@@ -87,38 +83,29 @@ async def refresh_appstore(app: dict) -> dict:
     return info
 
 
-def same_version(a: str, b: str) -> bool:
-    """'454.1' and '454.1.0' are the same version; trailing zeros don't count."""
-    def parts(s):
-        nums = [int(x) for x in re.findall(r"\d+", s or "")]
-        while nums and nums[-1] == 0:
-            nums.pop()
-        return nums
-    return bool(a and b) and parts(a) == parts(b)
-
-
-async def enrich_version(app: dict, v: dict) -> None:
+async def enrich_versions(app: dict, versions: list[dict]) -> bool:
+    """Fill in the release notes of these versions of one app, looking the app up once.
+    Returns False if GitHub or the App Store didn't answer; notes saved from it stay."""
+    if not versions:
+        return True
     own = is_own(app)
-
-    async def no_appstore():
-        return None
-    # Your own app: its GitHub release is matched by the app's version, and
-    # there's no App Store listing to look up.
-    rel, info = await asyncio.gather(
-        enrich.github_release(app.get("github_repo", ""), v["version"] if own else v.get("tweakVersion")),
-        no_appstore() if own else refresh_appstore(app),
-        return_exceptions=True,
-    )
-    v["github_release"] = rel if isinstance(rel, dict) else None
-    # App Store notes describe the *current* store version, so only attach them
-    # when this IPA is built on that exact version. Your own app has none.
-    if own:
-        v["appstore_notes"] = None
-    elif isinstance(info, dict) and same_version(info.get("version", ""), v["version"]):
-        v["appstore_notes"] = {"version": info["version"], "releaseNotes": info.get("releaseNotes", "")}
-    else:
-        v.setdefault("appstore_notes", None)
-    v["localizedDescription"] = enrich.compose_notes(app, v)
+    releases, info = await asyncio.gather(
+        enrich.github_releases(app.get("github_repo", "")),
+        enrich.appstore_lookup("") if own else refresh_appstore(app))   # your own app has no listing to look up
+    for v in versions:
+        # Your own app's GitHub release is matched by the app's version, a tweak's by the tweak's.
+        if releases is not None:
+            v["github_release"] = enrich.pick_release(releases, v["version"] if own else v.get("tweakVersion"))
+        # App Store notes describe the *current* store version, so only attach them
+        # when this IPA is built on that exact version. Your own app has none.
+        if own:
+            v["appstore_notes"] = None
+        elif info and info["version"] and version_tuple(info["version"]) == version_tuple(v["version"]):
+            v["appstore_notes"] = {"version": info["version"], "releaseNotes": info.get("releaseNotes", "")}
+        else:
+            v.setdefault("appstore_notes", None)
+        v["localizedDescription"] = enrich.compose_notes(app, v)
+    return releases is not None and info is not None
 
 
 def published_name(app: dict, version: str, tweak_version: str, variant: str | None, sha: str) -> str:
@@ -130,6 +117,14 @@ def published_name(app: dict, version: str, tweak_version: str, variant: str | N
 
 
 async def ingest(tmp_path: Path, original_name: str, custom_notes: str = "", origin: str = "upload") -> dict:
+    """Publish an .ipa. The file at tmp_path is moved into place, or deleted if it can't be published."""
+    try:
+        return await _publish(tmp_path, original_name, custom_notes, origin)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+async def _publish(tmp_path: Path, original_name: str, custom_notes: str, origin: str) -> dict:
     meta = await asyncio.to_thread(inspect_ipa, tmp_path)
     if not meta["bundleIdentifier"] or not meta["version"]:
         raise ValueError("The .ipa is missing a bundle ID or version in Info.plist.")
@@ -137,12 +132,11 @@ async def ingest(tmp_path: Path, original_name: str, custom_notes: str = "", ori
 
     existing = next((v for v in store.data["versions"] if v["sha256"] == sha), None)
     if existing:
-        tmp_path.unlink(missing_ok=True)
         return {**existing, "duplicate": True}
 
     created = meta["bundleIdentifier"] not in store.data["apps"]
     app = store.ensure_app(meta["bundleIdentifier"], meta["name"])
-    if created and await enrich.appstore_listed(meta["bundleIdentifier"]) is False:
+    if created and await refresh_appstore(app) == {}:
         # A new bundle ID the App Store says it doesn't have is an app you made.
         # (If the App Store couldn't be asked, it stays a tweak; change it on the Listing tab.)
         app["kind"] = "own"
@@ -172,7 +166,7 @@ async def ingest(tmp_path: Path, original_name: str, custom_notes: str = "", ori
         "published": True,
     }
     try:
-        await enrich_version(app, v)
+        await enrich_versions(app, [v])
     except Exception as e:  # enrichment is a nice-to-have; never lose an upload over it
         v["localizedDescription"] = enrich.compose_notes(app, v)
         v["enrich_error"] = str(e)

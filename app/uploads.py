@@ -49,10 +49,21 @@ def _fresh(u: dict, share: float = 1) -> bool:
     return time.time() - u.get("added_ts", 0) <= MAX_AGE * share
 
 
-def find(token: str, filename: str, count: bool = True) -> Path | None:
+def _share(size: int, rng: str) -> float:
+    """How much of a file a Range header asks for, from 0 to 1. Anything unusual counts as all of it."""
+    m = re.fullmatch(r"\s*bytes\s*=\s*(\d{0,18})\s*-\s*(\d{0,18})\s*", rng, re.I)
+    if not m or not size or not (m[1] or m[2]):
+        return 1
+    last = size - 1
+    start, end = (int(m[1]), min(int(m[2] or last), last)) if m[1] else (max(size - int(m[2]), 0), last)
+    return (end - start + 1) / size if start <= end else 1
+
+
+def find(token: str, filename: str, rng: str = "", count: bool = True) -> Path | None:
     """The file behind a secret link, or None if the link is wrong, expired or used up.
 
-    count=False for requests that don't start a new download (HEAD, resumed ranges).
+    Part of the file (rng, a Range header) uses up that part of a download, so a download
+    can be resumed but the limit can't be avoided. count=False for HEAD.
     """
     u = next((u for u in _list() if secrets.compare_digest(u["token"].encode(), token.encode())), None)
     if not u or u["filename"] != filename:
@@ -63,7 +74,7 @@ def find(token: str, filename: str, count: bool = True) -> Path | None:
     if count:
         if u.get("downloads", 0) >= MAX_DOWNLOADS:
             return None
-        u["downloads"] = u.get("downloads", 0) + 1
+        u["downloads"] = u.get("downloads", 0) + _share(u.get("size", 0), rng)
         store.save()
     return UPLOAD_DIR / u["stored"]
 
@@ -79,9 +90,10 @@ def remove(uid: str) -> bool:
     return True
 
 
-def forget_dead_links() -> None:
+def forget_dead_links() -> bool:
     """Blank saved build inputs that point to an upload that no longer exists,
-    so the form doesn't offer a link that would 404."""
+    so the form doesn't offer a link that would 404. Returns True if any did."""
+    changed = False
     live = {u["token"] for u in _list()}
     for app in store.data["apps"].values():
         saved = (app.get("build") or {}).get("inputs") or {}
@@ -89,6 +101,8 @@ def forget_dead_links() -> None:
             m = LINK.search(str(v))
             if m and m.group(1) not in live:
                 saved[k] = ""
+                changed = True
+    return changed
 
 
 def remove_linked(values) -> None:
@@ -122,8 +136,8 @@ async def prune_loop() -> None:
 def prune() -> None:
     for u in [u for u in _list() if not _fresh(u)]:
         remove(u["id"])
-    forget_dead_links()   # also catches links whose upload was deleted by an older version
-    store.save()
+    if forget_dead_links():   # also catches links whose upload was deleted by an older version
+        store.save()
 
 
 def link(base: str, u: dict) -> str:

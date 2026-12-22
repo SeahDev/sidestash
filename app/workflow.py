@@ -2,9 +2,7 @@
 import httpx
 import yaml
 
-from .enrich import gh_headers
-
-API = "https://api.github.com"
+from .enrich import API, gh_headers
 
 
 class WorkflowError(Exception):
@@ -53,7 +51,7 @@ async def fetch_inputs(fork: str, workflow: str, ref: str) -> list[dict]:
         raise WorkflowError("Fill in your fork and the workflow file first.")
     url = f"{API}/repos/{fork}/contents/.github/workflows/{workflow}"
     headers = {**gh_headers(), "Accept": "application/vnd.github.raw+json"}
-    async with httpx.AsyncClient(timeout=20, headers=headers) as c:
+    async with httpx.AsyncClient(timeout=20, headers=headers, follow_redirects=True) as c:
         try:
             r = await c.get(url, params={"ref": ref or "main"})
         except httpx.TransportError:

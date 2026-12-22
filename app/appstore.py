@@ -23,7 +23,7 @@ import httpx
 
 from . import uploads
 from .ipa import inspect_ipa
-from .store import TMP_DIR
+from .store import TMP_DIR, save_stream
 
 log = logging.getLogger("appstore")
 
@@ -175,15 +175,10 @@ def chosen(inputs: dict) -> dict[str, str | None]:
     return out
 
 
-def cleanup() -> None:
-    """At startup: files left by a fetch that a restart cut off."""
+def reset() -> None:
+    """At startup: a lock for this server's event loop."""
     global _one
     _one = asyncio.Lock()
-    for f in TMP_DIR.glob("appstore-*.part"):
-        try:
-            f.unlink(missing_ok=True)
-        except OSError as e:   # never worth keeping the source offline for
-            log.warning("couldn't delete a leftover download (%s)", type(e).__name__)
 
 
 async def _ask(client, bundle, version_id, acquire) -> str:
@@ -235,9 +230,7 @@ async def _take(client, remote, tmp: Path) -> None:
     async with client.stream("GET", f"/jobs/{remote}/ipa") as r:
         if r.status_code != 200:
             raise AppStoreError("lost")
-        with open(tmp, "wb") as f:
-            async for chunk in r.aiter_bytes(1 << 20):
-                f.write(chunk)
+        await save_stream(r.aiter_bytes(1 << 20), tmp)
 
 
 class _Once(dict):

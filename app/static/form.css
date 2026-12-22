@@ -1,0 +1,17 @@
+/* The sign-in and unlock pages: one small centred form. */
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:var(--bg-2);color:var(--text);font:15px/1.47 var(--font);letter-spacing:-.01em}
+@media (prefers-color-scheme:dark){body{background:var(--bg)}}
+main{width:100%;max-width:360px;text-align:center}
+.logo{width:72px;height:72px;border-radius:var(--icon-radius);display:block;margin:0 auto 18px;box-shadow:0 0 0 .5px var(--icon-edge)}
+h1{font:700 28px/1.15 var(--font-display);letter-spacing:-.02em;margin:0 0 6px}
+p.sub{color:var(--text-2);margin:0 0 26px}
+form{display:flex;flex-direction:column;gap:12px;text-align:left}
+label{display:flex;flex-direction:column;gap:6px;font-size:13px;font-weight:500;color:var(--text-2)}
+input{width:100%;min-height:44px;padding:0 14px;border:1px solid var(--sep);border-radius:12px;background:var(--bg);color:var(--text);font:400 17px var(--font);letter-spacing:-.01em}
+input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)}
+button{margin-top:8px;min-height:44px;border:0;border-radius:980px;background:var(--accent);color:var(--on-accent);font:600 17px var(--font);cursor:pointer}
+button:hover{background:var(--accent-pressed)}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.err{color:var(--red);font-size:14px;margin:0 0 4px;text-align:center}
