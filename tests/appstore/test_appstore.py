@@ -206,6 +206,17 @@ class ServiceTests(Base):
             with mock.patch.object(tools, "ipatool", cut): self.finish(s, s.fetch("a.b", None, False))
             self.assertEqual((s.home / ".ipatool/account").read_bytes(), whole); json.loads((s.home / ".ipatool/cookies").read_text())
 
+    def test_cut_off_login_keeps_the_old_session(self):
+        s = self.ready(); before = (s.home / ".ipatool/cookies").read_text(); home = Path(s.login_begin())
+        (home / ".ipatool").mkdir(exist_ok=True); (home / ".ipatool/account").write_text("b"); (home / ".ipatool/cookies").write_text("[{")
+        with self.assertRaisesRegex(VaultError, "earlier one was kept"): s.login_end(True)
+        self.assertEqual((s.home / ".ipatool/cookies").read_text(), before); self.assertFalse(s.slot.locked())
+
+    def test_forget_says_when_the_vault_is_still_there(self):
+        s = self.ready()
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError), self.assertRaisesRegex(VaultError, "forget' again"): s.forget()
+        s.forget(); self.assertEqual(s.state(), "no_vault")
+
     def test_lock_and_forget_clear_every_folder(self):
         for close in ("lock", "forget"):
             s = Service(self.data, self.run_dir)

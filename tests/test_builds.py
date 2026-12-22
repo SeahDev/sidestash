@@ -108,7 +108,13 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_damaged_artifact_fails_the_import_and_deletes_nothing(self):
         ipa = self.zip({"Payload/A.app/Info.plist": b"x", "Payload/A.app/res": b"RESOURCE"})
         bad = ipa.replace(b"RESOURCE", b"RESOURCF")
-        for name, content in (("app-b", b"cut off"), ("app-b", self.zip({"2.ipa": bad})), ("app-b.ipa", bad),
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as z, self.assertWarns(UserWarning):
+            z.writestr("Payload/A.app/Info.plist", b"x")
+            z.writestr("Payload/A.app/res", b"RESOURCE")
+            z.writestr("Payload/A.app/res", b"fine")
+        twice = archive.getvalue().replace(b"RESOURCE", b"RESOURCF")
+        for name, content in (("app-b", b"cut off"), ("app-b.ipa", twice), ("app-b", self.zip({"2.ipa": bad})), ("app-b.ipa", bad),
                               ("report.log", self.zip({"x.zip": b"cut off"}))):
             with self.subTest(name, content=content[:20]):
                 self.events.clear()
@@ -121,11 +127,12 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(name, self.build["error"])
 
     async def test_debug_ipa_is_imported_and_plain_file_is_skipped(self):
-        self.second_name = "app-debug.ipa"
-        await self.watch_build()
-        self.assertIn("import 2.ipa", self.events)
-        self.events.clear()
-        self.build["status"] = "in_progress"
+        for name in ("app-debug.ipa", "app-debug", "ios-91deb28"):
+            self.second_name = name
+            await self.watch_build()
+            self.assertIn("import 2.ipa", self.events)
+            self.events.clear()
+            self.build["status"] = "in_progress"
         self.second_name, self.damaged = "log.txt", httpx.Response(200, content=b"all good")
         await self.watch_build()
         self.assertEqual(self.events, ["import 1.ipa", "delete 1", "delete 2", "delete 3"])

@@ -164,6 +164,8 @@ class Service:
             except OSError as e:
                 log.error("couldn't clear everything (%s)", type(e).__name__)
                 failed = True
+        if failed and close == self.vault.forget and self.vault.exists:
+            raise VaultError("The vault is closed, but its file couldn't be deleted. Check the data folder's permissions, then run 'appstore forget' again.")
         if failed:
             raise VaultError("The vault is closed, but some unlocked files couldn't be deleted. Restart the container to clear them.")
 
@@ -216,6 +218,8 @@ class Service:
             fresh = self.login_home / ".ipatool"
             if not ok or not (fresh / "account").exists():
                 return ""
+            if not self._whole(fresh, self.home / ".ipatool"):
+                raise VaultError("The sign-in wasn't saved properly, so the earlier one was kept. Try again.")
             user = tools.login_user(self.login_home)
             shutil.rmtree(self.home / ".ipatool", ignore_errors=True)
             shutil.copytree(fresh, self.home / ".ipatool")

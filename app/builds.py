@@ -22,7 +22,7 @@ POLL_SECONDS = 30
 TIMEOUT = dt.timedelta(hours=3)
 MAX_MISSES = 10  # failed polls in a row (about 5 minutes) before a build is marked failed
 PLAIN_FILES = {".txt", ".log", ".md", ".json", ".xml", ".html", ".plist", ".yml", ".yaml", ".csv", ".sha256"}
-DEB = re.compile(r"(?<![a-z])debs?(?![a-z])")   # "package-deb", but not "app-debug.ipa"
+DEB = re.compile(r"(?<![a-z0-9])debs?(?![a-z0-9])")   # "package-deb", but not "app-debug" or a commit like 91deb28
 DAMAGED = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError)   # what zipfile raises for one
 _tasks: dict[str, asyncio.Task] = {}
 
@@ -328,8 +328,10 @@ def _copy_member(z: zipfile.ZipFile, name: str) -> Path:
 def _check_ipa(path: Path) -> None:
     """Read the whole IPA, so a damaged file inside it is noticed before it's published."""
     with zipfile.ZipFile(path) as z:
-        if z.testzip():
-            raise zipfile.BadZipFile("damaged file inside")
+        for info in z.infolist():   # testzip() goes by name, so it misses one of two files with the same name
+            with z.open(info) as f:   # reading to the end checks it
+                while f.read(1 << 20):
+                    pass
 
 
 def _extract_ipas(zpath: Path, artifact_name: str, depth: int = 0) -> tuple[list[tuple[Path, str]], list[str]]:
