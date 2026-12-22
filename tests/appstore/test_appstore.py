@@ -214,6 +214,13 @@ class ServiceTests(Base):
         s.auto_lock(); self.assertEqual(list(s.home.iterdir()), [])
         s.unlock(PASS); self.assertEqual(s.state(), "ready")
 
+    def test_a_change_that_already_happened_is_fine_and_a_typo_counts_once(self):
+        s = self.ready(); new = "another long passphrase"; s.change_passphrase(PASS, new); before = s.vault.path.read_bytes()
+        s.change_passphrase(PASS, new); self.assertEqual(s.vault.path.read_bytes(), before)
+        for i in range(4):
+            with self.assertRaisesRegex(VaultError, "Wrong"): s.change_passphrase("nope nope nope", "not it either")
+        s.change_passphrase(new, PASS); self.assertEqual(s.wrong, 0)
+
     def test_not_tmpfs_stays_locked(self):
         s = self.ready(); s.lock()
         with mock.patch.object(service_mod, "in_memory", lambda f: False), self.assertRaises(VaultError): s.unlock(PASS)

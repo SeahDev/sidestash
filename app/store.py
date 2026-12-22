@@ -97,9 +97,10 @@ def write_private(path, text: str) -> None:
 
 
 def clear_tmp() -> None:
-    """At startup: files left by an upload, build import or backup that a restart cut off."""
-    for pattern in ("*.part", "*.ipa", "artifact-*.zip", "backup-*.zip"):
-        for f in TMP_DIR.glob(pattern):
+    """At startup: files left by an upload, build import, backup or save that a restart cut off."""
+    for folder, patterns in ((TMP_DIR, ("*.part", "*.ipa", "artifact-*.zip", "backup-*.zip")),
+                             (DATA_DIR, ("admin.*.tmp", "session.*.tmp"))):      # from write_private
+        for f in (f for pattern in patterns for f in folder.glob(pattern)):
             try:
                 f.unlink(missing_ok=True)
             except OSError as e:   # never worth keeping the source offline for

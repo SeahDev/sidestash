@@ -82,7 +82,7 @@ def make_app(state="ready", outcome="ok", delay=3.0, name_delay=1.0, token=TOKEN
     @app.post("/passphrase", dependencies=auth)
     async def change_passphrase(request: Request):
         body = await request.json()
-        if body["old"] != app.state.passphrase:
+        if app.state.passphrase not in (body["old"], body["new"]):      # new: it had already changed
             return wrong_passphrase()
         app.state.passphrase = body["new"]
         return status()

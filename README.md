@@ -288,7 +288,8 @@ scheme with a short content hash added, e.g. `Sparkle_1.6.1_Instagram_454.1.0_09
   vault: without its password, run `appstore forget` and set it up again.
 - **Wrong passwords are throttled:** 10 in 15 minutes locks that address out
   for 15 minutes, and 100 from anywhere stops all sign-ins for as long. Devices
-  already signed in keep working.
+  already signed in keep working, and unlocking the vault or changing the password
+  there has a limit of its own (10 in 15 minutes).
 - **Cross-site requests are refused.** Changes are only accepted with the
   `X-Sidestash` header the dashboard sends, which another site can't add.
   `scripts/upload.sh` uses `ADMIN_TOKEN` instead, which browsers never send on

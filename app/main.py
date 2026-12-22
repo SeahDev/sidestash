@@ -72,7 +72,9 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 FAIL_LIMIT, FAIL_WINDOW = 10, 15 * 60          # 10 wrong passwords in 15 minutes locks that address out
 FAIL_TOTAL = 100                               # this many from anywhere stops all sign-ins: on your own network, an address can be made up
-_failures: dict[str, list[float]] = {}
+_failures: dict[str | None, list[float]] = {}
+SIGNED_IN = None                               # counted apart from any address, so nobody else can use up your tries.
+                                               # Not text: an address can be made up, and could then match it.
 _checker = ThreadPoolExecutor(1, "password")
 
 
@@ -84,7 +86,7 @@ def _client(request: Request) -> str:
     return request.client.host if request.client else "?"
 
 
-def _locked_out(ip: str) -> bool:
+def _locked_out(who: str | None) -> bool:
     now = time.monotonic()
     for address, times in list(_failures.items()):     # forget old ones, whoever they were from
         recent = [t for t in times if now - t < FAIL_WINDOW]
@@ -92,24 +94,29 @@ def _locked_out(ip: str) -> bool:
             _failures[address] = recent
         else:
             _failures.pop(address, None)
-    return len(_failures.get(ip, [])) >= FAIL_LIMIT or sum(map(len, _failures.values())) >= FAIL_TOTAL
+    if len(_failures.get(who, [])) >= FAIL_LIMIT:
+        return True
+    return who != SIGNED_IN and sum(len(times) for address, times in _failures.items() if address != SIGNED_IN) >= FAIL_TOTAL
 
 
 async def _with_password(request: Request, password: str, user: str | None = None, then=lambda: None) -> tuple[str, object]:
     """Check the password: "ok", "wrong" or "locked", and what `then` returned if it was right.
+    user: the name typed to sign in, or None for someone signed in who's asked again.
 
-    A wrong one counts towards locking that address out. All of it, `then` included, is one at a
-    time in a thread of its own: guesses can't get in before earlier ones are counted, nothing acts
-    on a password that has just been changed, and waiting ones don't hold up the source."""
+    A wrong one counts towards locking that address out, or whoever is signed in. All of it, `then`
+    included, is one at a time in a thread of its own: guesses can't get in before earlier ones are
+    counted, nothing acts on a password that has just been changed, and waiting ones don't hold up
+    the source."""
     ip = _client(request)
+    who = SIGNED_IN if user is None else ip
 
     def run():
-        if _locked_out(ip):
+        if _locked_out(who):
             return "locked", None
         if password_.matches(password) and (user is None or _same(user, ADMIN_USER)):
-            _failures.pop(ip, None)
+            _failures.pop(who, None)
             return "ok", then()
-        _failures.setdefault(ip, []).append(time.monotonic())
+        _failures.setdefault(who, []).append(time.monotonic())
         logging.warning("Wrong dashboard password from %s", ip)
         return "wrong", None
     return await asyncio.get_running_loop().run_in_executor(_checker, run)
@@ -568,11 +575,14 @@ async def appstore_unlock(request: Request):
     old: the vault's, if it still has another one. It then moves to the dashboard password."""
     one = password_.is_saved()
     [passphrase], old = await _typed(request, "passphrase"), ""
-    if len(passphrase) > password_.MAX:         # the container's limit too
-        raise HTTPException(400, f"Use at most {password_.MAX} characters.")
+    if one and (await request.json()).get("old"):
+        [old] = await _typed(request, "old")
+    if len(old) > password_.MAX:         # the container's limit too
+        raise HTTPException(400, "A passphrase this long can't be entered here. In the App Store container's Console, run "
+                                 "appstore passphrase and choose your Sidestash password as the new one.")
+    if len(passphrase) > password_.MAX:
+        raise HTTPException(400, "A passphrase this long only works in the App Store container's Console: appstore unlock")
     if one:
-        if (await request.json()).get("old"):
-            [old] = await _typed(request, "old")
         await _confirm(request, passphrase)
     try:
         note = await appstore.unlock(passphrase, old)

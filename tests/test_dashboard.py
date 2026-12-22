@@ -127,12 +127,16 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(c.get("/source.json", headers={"If-None-Match": source.headers["etag"]}).status_code, 304)
 
     def test_startup_clears_what_a_restart_cut_off_and_nothing_else(self):
+        secrets = [store_mod.DATA_DIR / n for n in ("admin.1a2b3c4d.tmp", "session.1a2b3c4d.tmp")]
+        for p in secrets:
+            p.write_text("x")
         names = ("abc.part", "abc.ipa", "artifact-1.zip", "backup-1.zip", "notes.txt")
         for name in names:
             (store_mod.TMP_DIR / name).write_bytes(b"x")
         self.addCleanup((store_mod.TMP_DIR / "notes.txt").unlink)
         self.client()
         self.assertEqual(self.leftovers(), ["notes.txt"])
+        self.assertFalse(any(p.exists() for p in secrets))
 
     def test_changing_the_type_looks_the_app_up_once_and_rewrites_every_version(self):
         app = store_mod.store.ensure_app("com.example.dash", "Dash")
@@ -276,9 +280,12 @@ class DashboardTests(unittest.TestCase):
         c = self.signed_in()
         self.assertEqual(self.login(c, "no"), "wrong")
         self.assertEqual(self.login(c, "pw", "someone"), "wrong")
-        self.assertEqual(c.post("/api/password", json={"current": "no", "new": "long enough now"}).status_code, 409)
+        self.assertEqual(self.login(c, "no"), "wrong")
         self.assertEqual(self.login(c, "pw"), "locked")
-        r = c.post("/api/password", json={"current": "pw", "new": "long enough now"})
+        change = lambda pw: c.post("/api/password", json={"current": pw, "new": "long enough now"})
+        for _ in range(main.FAIL_LIMIT):                             # a limit of its own once signed in
+            self.assertIn("isn't your current", change("no").json()["detail"])
+        r = change("pw")
         self.assertIn("Too many", r.json()["detail"])
         self.assertFalse(password.is_saved())
         self.assertEqual(c.get("/api/state").status_code, 200)       # signed in already
@@ -464,6 +471,13 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(self.login(c, "pw"), "locked")
             c.cookies.set(main.SESSION_COOKIE, main._new_session())
             self.assertEqual(c.get("/api/state").status_code, 200)
+
+    def test_a_made_up_address_cannot_pass_for_the_signed_in_owner(self):
+        c = self.signed_in()
+        with patch.object(main, "_client", lambda r: str(main.SIGNED_IN)):
+            for _ in range(main.FAIL_LIMIT):
+                self.login(c, "no")
+        self.assertEqual(c.post("/api/password", json={"current": "pw", "new": "long enough now"}).status_code, 200)
 
     def test_a_right_password_clears_the_count_and_other_sites_are_refused(self):
         c = self.client()

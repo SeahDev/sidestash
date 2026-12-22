@@ -255,6 +255,35 @@ class AppStoreTests(unittest.TestCase):
             self.assertEqual(self.fake.state.passphrase, self.NEW)
             self.assertEqual(self.unlock(self.NEW, fake.PASSPHRASE)[0], 200)     # the old one is refused by now
 
+    def test_a_wrong_old_passphrase_is_one_try_and_never_looks_like_a_move(self):
+        self.choose_password()
+        self.fake.state.log.clear()
+        self.assertEqual(self.fake.state.mode, "ready")      # opened meanwhile, so any unlock would succeed
+        with patch.object(appstore, "TRANSPORT", httpx.ASGITransport(self.fake)):
+            status, body = self.unlock(self.NEW, "not the old one")
+        self.assertEqual((status, body["old_needed"]), (409, True))
+        self.assertEqual(self.fake.state.log, ["POST /passphrase"])
+
+    def test_passphrases_too_long_for_here_point_to_the_console(self):
+        long = "x" * 1025
+        self.assertIn("appstore unlock", self.unlock(long)[1]["detail"])
+        self.choose_password()
+        self.fake.state.log.clear()
+        status, body = self.unlock(self.NEW, long)
+        self.assertEqual(status, 400)
+        self.assertIn("appstore passphrase", body["detail"])
+        self.assertEqual(self.fake.state.log, [])
+
+    def test_someone_elses_wrong_sign_ins_dont_stop_an_unlock(self):
+        self.choose_password()
+        self.fake.state.passphrase = self.NEW
+        stranger = TestClient(main.app, follow_redirects=False)
+        for _ in range(main.FAIL_LIMIT + 1):
+            r = stranger.post("/login", data={"username": "admin", "password": "no"})
+        self.assertIn("locked", r.headers["location"])
+        with patch.object(main, "FAIL_TOTAL", 5):
+            self.assertEqual(self.unlock(self.NEW)[0], 200)
+
     def test_a_wrong_dashboard_password_never_reaches_the_vault(self):
         self.choose_password()
         self.fake.state.log.clear()

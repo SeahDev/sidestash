@@ -147,10 +147,10 @@ async def unlock(passphrase: str, old: str = "") -> str:
         try:
             await change_passphrase(old, passphrase)
         except AppStoreError as e:
-            if e.code == "no_route":       # a container from before it could do this
-                passphrase, note = old, "Unlocked. Update the App Store container, or it will keep asking for its old passphrase."
-            elif e.code != "wrong_passphrase":      # it may have moved in an earlier try, so see if it opens
+            if e.code != "no_route":
                 raise
+            # a container from before it could do this
+            passphrase, note = old, "Unlocked. Update the App Store container, or it will keep asking for its old passphrase."
     await _with_passphrase("/unlock", UNLOCK_FAILED, passphrase=passphrase)
     return note
 

@@ -138,10 +138,17 @@ class Vault:
 
     def change(self, old: str, new: str) -> None:
         """Make `new` the passphrase. A locked vault stays locked, and nothing is unpacked.
-        It re-encrypts what the file holds, never the open copy, which could be incomplete."""
+        It re-encrypts what the file holds, never the open copy, which could be incomplete.
+        Fine if `new` opens it already: an earlier change worked, but its answer got lost."""
         if len(new) < MIN_PASSPHRASE:
             raise VaultError(f"Use a passphrase of at least {MIN_PASSPHRASE} characters.", "too_short")
-        data, _, _ = self._open(old)
+        try:
+            data, _, _ = self._open(old)
+        except VaultError as e:
+            if e.code != "wrong_passphrase":
+                raise
+            self._open(new)
+            return
         salt = os.urandom(SALT)
         self._write(data, derive(new, salt), salt)
 
