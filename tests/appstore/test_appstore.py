@@ -77,6 +77,43 @@ class VaultTests(Base):
         with mock.patch("os.replace", side_effect=OSError), self.assertRaises(OSError): v.save()
         v.lock(); v.unlock(PASS); self.assertEqual((v.folder / "a/secret").read_text(), "hush-hush")
 
+    def test_changing_the_passphrase(self):
+        v = self.make(); new = "another long passphrase"
+        for locked in (True, False):
+            v.lock(); before = v.path.read_bytes()
+            if not locked: v.unlock(PASS); (v.folder / "a/secret").write_text("newer")   # not saved yet
+            for old, new_, code in (("wrong passphrase!", new, "wrong_passphrase"), (PASS, "short", "too_short")):
+                with self.assertRaises(VaultError) as e: v.change(old, new_)
+                self.assertEqual((e.exception.code, v.path.read_bytes()), (code, before))
+            with mock.patch("os.replace", side_effect=OSError), self.assertRaises(OSError): v.change(PASS, new)
+            self.assertEqual(v.path.read_bytes(), before)
+            v.change(PASS, new)
+            self.assertNotEqual(v.path.read_bytes()[8:24], before[8:24])        # a salt of its own
+            self.assertEqual((v.unlocked, bool(list(v.folder.iterdir()))), (not locked, not locked))
+            if not locked: v.save()                                            # later saves keep the new one
+            v.lock()
+            with self.assertRaises(VaultError): v.unlock(PASS)
+            v.unlock(new); self.assertEqual((v.folder / "a/secret").read_text(), "hush-hush" if locked else "newer")
+            v.change(new, PASS)
+
+    def test_changing_the_passphrase_never_saves_a_half_open_vault(self):
+        v, new = self.make(), "another long passphrase"          # still open, as when the time is up
+        with mock.patch.object(vault_mod, "unpack", side_effect=OSError), self.assertRaises(OSError): v.unlock(PASS)
+        self.assertFalse(v.unlocked)
+        v.change(PASS, new); v.unlock(new); self.assertEqual((v.folder / "a/secret").read_text(), "hush-hush")
+        (v.folder / "a/secret").unlink()                         # something went wrong with the open copy
+        v.change(new, PASS); v.lock(); v.unlock(PASS); self.assertEqual((v.folder / "a/secret").read_text(), "hush-hush")
+
+    def test_a_changed_passphrase_stays_changed_if_the_disk_complains_afterwards(self):
+        v, new, real = self.make(), "another long passphrase", os.fsync
+        def fsync(fd):
+            if os.path.isdir(fd): raise OSError
+            real(fd)
+        with mock.patch("os.fsync", fsync), self.assertRaises(OSError): v.change(PASS, new)
+        v.save(); v.lock()
+        with self.assertRaises(VaultError): v.unlock(PASS)
+        v.unlock(new)
+
     def test_unsafe_archives_are_refused(self):
         for name, kind in (("../x", tarfile.REGTYPE), ("/x", tarfile.REGTYPE), ("l", tarfile.SYMTYPE), ("h", tarfile.LNKTYPE)):
             b = io.BytesIO()
@@ -158,6 +195,33 @@ class ServiceTests(Base):
         for _ in range(5):
             with self.assertRaises(VaultError): s.unlock("nope nope nope")
         with self.assertRaisesRegex(VaultError, "Too many"): s.unlock(PASS)
+
+    def test_changing_the_passphrase_leaves_the_time_and_shares_the_limit(self):
+        s = self.ready(); at, new = s.lock_at, "another long passphrase"
+        s.change_passphrase(PASS, new); self.assertEqual((s.state(), s.lock_at), ("ready", at))
+        for _ in range(6):                                       # not a guess, so never slowed
+            with self.assertRaisesRegex(VaultError, "at least 12"): s.change_passphrase(new, "short")
+        s.lock(); s.change_passphrase(new, PASS); self.assertEqual(s.state(), "locked"); self.assertEqual(list(s.home.iterdir()), [])
+        for i in range(5):
+            with self.assertRaises(VaultError): s.change_passphrase("nope nope nope", new) if i % 2 else s.unlock("nope nope nope")
+        with self.assertRaisesRegex(VaultError, "Too many"): s.change_passphrase(PASS, new)
+        s.retry_at = 0; s.unlock(PASS); self.assertEqual(s.state(), "ready"); self.assertFalse(s.slot.locked())
+
+    def test_a_failed_reopening_is_cleaned_up_later(self):
+        s = self.ready(); s.lock_at = time.monotonic() - 1
+        with mock.patch.object(vault_mod, "empty", side_effect=OSError), self.assertRaises(OSError): s.unlock(PASS)
+        self.assertEqual(s.state(), "locked"); self.assertTrue(list(s.home.iterdir()))
+        s.auto_lock(); self.assertEqual(list(s.home.iterdir()), [])
+        s.unlock(PASS); self.assertEqual(s.state(), "ready"); s.lock_at = time.monotonic() - 1
+        with mock.patch.object(Path, "iterdir", side_effect=OSError), self.assertRaises(OSError): s.unlock(PASS)
+        s.auto_lock(); self.assertEqual(list(s.home.iterdir()), [])
+
+    def test_a_change_that_already_happened_is_fine_and_a_typo_counts_once(self):
+        s = self.ready(); new = "another long passphrase"; s.change_passphrase(PASS, new); before = s.vault.path.read_bytes()
+        s.change_passphrase(PASS, new); self.assertEqual(s.vault.path.read_bytes(), before)
+        for i in range(4):
+            with self.assertRaisesRegex(VaultError, "Wrong"): s.change_passphrase("nope nope nope", "not it either")
+        s.change_passphrase(new, PASS); self.assertEqual(s.wrong, 0)
 
     def test_not_tmpfs_stays_locked(self):
         s = self.ready(); s.lock()
@@ -366,7 +430,7 @@ class ApiTests(Base):
         s = self.ready(); c = TestClient(make_app(s, TOKEN)); ok = {"Authorization": "Bearer " + TOKEN}
         self.assertEqual(c.get("/healthz").json(), {"ok": True})
         for h in ({}, {"Authorization": "Bearer nope"}, {"Authorization": TOKEN}):
-            for m, u in (("GET", "/status"), ("POST", "/unlock"), ("GET", "/versions?bundle_id=a.b"), ("POST", "/fetch"), ("GET", "/jobs/x"), ("GET", "/jobs/x/ipa"), ("DELETE", "/jobs/x")):
+            for m, u in (("GET", "/status"), ("POST", "/unlock"), ("POST", "/passphrase"), ("GET", "/versions?bundle_id=a.b"), ("POST", "/fetch"), ("GET", "/jobs/x"), ("GET", "/jobs/x/ipa"), ("DELETE", "/jobs/x")):
                 self.assertEqual(c.request(m, u, headers=h).status_code, 401, u)
         for body in ({"bundle_id": "--purchase"}, {"bundle_id": "a b"}, {"bundle_id": "a.b\n"}, {"bundle_id": "a.b", "version_id": "1;2"}, {}):
             self.assertEqual(c.post("/fetch", json=body, headers=ok).status_code, 422, body)
@@ -389,6 +453,19 @@ class ApiTests(Base):
         for _ in range(5): r = go("nope nope nope"); self.assertEqual(r.status_code, 409); self.assertEqual(r.json()["error"]["code"], "wrong_passphrase"); self.assertNotIn("nope", r.text)
         self.assertEqual(go(PASS).json()["error"]["code"], "too_many_tries"); self.assertEqual(s.state(), "locked")
         s.retry_at = 0; self.assertEqual(go(PASS).json()["state"], "ready"); self.assertEqual(go(PASS).status_code, 200)
+
+
+    def test_change_passphrase(self):
+        s = self.ready(); s.lock(); c = TestClient(make_app(s, TOKEN), headers={"Authorization": "Bearer " + TOKEN})
+        go = lambda o, n: c.post("/passphrase", json={"old": o, "new": n}); new = "another long passphrase"
+        for o, n in (("", new), (PASS, ""), (PASS, "x" * 1025), (5, new), (PASS, None)):
+            r = go(o, n); self.assertEqual(r.status_code, 422); self.assertNotIn(PASS, r.text)
+        for o, n, code in ((PASS, "short", "too_short"), ("nope nope nope", new, "wrong_passphrase")):
+            r = go(o, n); self.assertEqual((r.status_code, r.json()["error"]["code"]), (409, code)); self.assertNotIn(o, r.text)
+        with mock.patch.object(s, "change_passphrase", side_effect=RuntimeError(PASS)), self.assertLogs("appstore", "ERROR") as logs: r = go(PASS, new)
+        self.assertNotIn(PASS, r.text + "".join(logs.output))
+        self.assertEqual(go(PASS, new).json()["state"], "locked")
+        s.unlock(new); self.assertEqual(s.state(), "ready")
 
 
 class ConsoleTests(Base):
@@ -419,6 +496,9 @@ class ConsoleTests(Base):
         self.assertEqual(s.state(), "ready"); self.assertIn("Locked.", self.cli("lock"))
         self.assertIn("Wrong passphrase", self.cli("unlock", ("Passphrase: ", "not this one!!")))
         out = self.cli("unlock", ("Passphrase: ", PASS)); self.assertIn("Unlocked and ready", out); self.assertNotIn(PASS, out)
+        self.assertIn("Nothing was changed", self.cli("passphrase", ("Current passphrase: ", PASS), ("New passphrase: ", "a new long one"), ("Again: ", "another one")))
+        out = self.cli("passphrase", ("Current passphrase: ", PASS), ("New passphrase: ", "a new long one"), ("Again: ", "a new long one"))
+        self.assertIn("Changed.", out); self.assertNotIn("a new long one", out); s.lock(); s.unlock("a new long one")
         self.assertIn("Nothing was deleted", self.cli("forget", ("go on: ", "no"))); self.assertIn("Deleted", self.cli("forget", ("go on: ", "DELETE")))
         self.assertEqual(s.state(), "no_vault")
 

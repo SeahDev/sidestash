@@ -1189,8 +1189,14 @@ function sourceView(){
         <div class="lockup-sub">Settings, versions, news and images in one zip. IPAs aren't included; back up the whole /data folder for those.</div></div>
       <a class="pill" href="/api/backup" download>Download</a></div>
     <div class="lockup-row" style="grid-template-columns:minmax(0,1fr) auto;border-top:1px solid var(--sep-soft)">
+      <div><div class="tool-name">Password</div>
+        <div class="lockup-sub">${{env: "Yours is readable in the container's settings (ADMIN_PASSWORD). Choose a new one here and only a scrambled copy is kept"+(S.appstore_ready?". It can then open the App Store vault too.":"."),
+          env_left: "ADMIN_PASSWORD isn't used any more. Remove it from the container's settings.",
+          saved: "Changing it signs out your other devices."}[S.password]||""}</div></div>
+      <a class="pill" href="/password">Change</a></div>
+    <div class="lockup-row" style="grid-template-columns:minmax(0,1fr) auto;border-top:1px solid var(--sep-soft)">
       <div><div class="tool-name">Sign out</div>
-        <div class="lockup-sub">Signs this browser out. Changing ADMIN_PASSWORD signs out every device.</div></div>
+        <div class="lockup-sub">Signs this browser out.</div></div>
       <button class="pill" data-signout>Sign out</button></div>
   </section>`;
 }

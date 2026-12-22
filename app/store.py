@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -74,10 +75,35 @@ async def save_stream(chunks, path: Path) -> None:
             await asyncio.to_thread(f.write, chunk)
 
 
+def write_private(path, text: str) -> bool:
+    """Replace a file in one step, so an interrupted save leaves the old one whole.
+    Returns whether the disk confirmed it. If not, a power cut could still bring the old one back."""
+    tmp = path.with_suffix(f".{secrets.token_hex(4)}.tmp")
+    try:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        d = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
+    except OSError:
+        return False
+    return True
+
+
 def clear_tmp() -> None:
-    """At startup: files left by an upload, build import or backup that a restart cut off."""
-    for pattern in ("*.part", "*.ipa", "artifact-*.zip", "backup-*.zip"):
-        for f in TMP_DIR.glob(pattern):
+    """At startup: files left by an upload, build import, backup or save that a restart cut off."""
+    for folder, patterns in ((TMP_DIR, ("*.part", "*.ipa", "artifact-*.zip", "backup-*.zip")),
+                             (DATA_DIR, ("admin.*.tmp", "session.*.tmp"))):      # from write_private
+        for f in (f for pattern in patterns for f in folder.glob(pattern)):
             try:
                 f.unlink(missing_ok=True)
             except OSError as e:   # never worth keeping the source offline for

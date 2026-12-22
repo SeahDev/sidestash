@@ -105,7 +105,8 @@ class Vault:
             self.lock()
             raise
 
-    def unlock(self, passphrase: str) -> None:
+    def _open(self, passphrase: str) -> tuple[bytes, bytes, bytes]:
+        """What's in the file, with its key and salt. Changes nothing."""
         try:
             if self.path.stat().st_size > MAX_SIZE:
                 raise VaultError("The vault file is damaged.")
@@ -122,6 +123,11 @@ class Vault:
             data = AESGCM(key).decrypt(nonce, body, header)
         except InvalidTag:
             raise wrong from None
+        return data, key, salt
+
+    def unlock(self, passphrase: str) -> None:
+        data, key, salt = self._open(passphrase)
+        self._key = self._salt = None      # if this fails, what's in the folder must never be saved
         empty(self.folder)
         try:
             unpack(data, self.folder)
@@ -130,13 +136,32 @@ class Vault:
             raise
         self._key, self._salt = key, salt
 
+    def change(self, old: str, new: str) -> None:
+        """Make `new` the passphrase. A locked vault stays locked, and nothing is unpacked.
+        It re-encrypts what the file holds, never the open copy, which could be incomplete.
+        Fine if `new` opens it already: an earlier change worked, but its answer got lost."""
+        if len(new) < MIN_PASSPHRASE:
+            raise VaultError(f"Use a passphrase of at least {MIN_PASSPHRASE} characters.", "too_short")
+        try:
+            data, _, _ = self._open(old)
+        except VaultError as e:
+            if e.code != "wrong_passphrase":
+                raise
+            self._open(new)
+            return
+        salt = os.urandom(SALT)
+        self._write(data, derive(new, salt), salt)
+
     def save(self) -> None:
-        """Replace the file in one step, so an interrupted save leaves the old one whole."""
         if not self.unlocked:
             raise VaultError("The vault is locked.")
+        self._write(pack(self.folder), self._key, self._salt)
+
+    def _write(self, data: bytes, key: bytes, salt: bytes) -> None:
+        """Replace the file in one step, so an interrupted save leaves the old one whole."""
         nonce = os.urandom(NONCE)
-        header = MAGIC + self._salt + nonce
-        blob = header + AESGCM(self._key).encrypt(nonce, pack(self.folder), header)
+        header = MAGIC + salt + nonce
+        blob = header + AESGCM(key).encrypt(nonce, data, header)
         if len(blob) > MAX_SIZE:
             raise VaultError("The vault would be too big to save.")
         tmp = self.path.with_suffix(".tmp")
@@ -146,6 +171,8 @@ class Vault:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
+        if self.unlocked:       # at once, or a later save would bring the old passphrase back
+            self._key, self._salt = key, salt
         d = os.open(self.path.parent, os.O_RDONLY)
         try:
             os.fsync(d)

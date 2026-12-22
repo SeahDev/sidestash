@@ -69,6 +69,7 @@ UNLOCK_FAILED = ("Couldn't unlock it from here. Update both containers, or open 
                  "Console and run: appstore unlock")
 
 _one = asyncio.Lock()
+one_change = asyncio.Lock()      # held from checking the dashboard password until the vault has answered
 
 
 class AppStoreError(Exception):
@@ -97,7 +98,7 @@ def _refusal(status: int, r: httpx.Response | None) -> AppStoreError:
         e = r.json()["error"]
         code, message = str(e["code"])[:40], str(e["message"])[:300]
     except Exception:
-        return AppStoreError("failed")
+        return AppStoreError("no_route" if status == 404 else "failed")
     return AppStoreError(code, message.replace(TOKEN, "…"))
 
 
@@ -127,12 +128,32 @@ async def status() -> dict:
     return {"state": state, "message": "" if state == "ready" else MESSAGES.get(state, MESSAGES["failed"])}
 
 
-async def unlock(passphrase: str) -> None:
+async def _with_passphrase(path: str, otherwise: str, **body: str) -> None:
     try:
         async with _client() as client:
-            await _call(client, "POST", "/unlock", json={"passphrase": passphrase})
+            await _call(client, "POST", path, json=body)
     except AppStoreError as e:
-        raise AppStoreError(e.code, UNLOCK_MESSAGES.get(e.code, UNLOCK_FAILED)) from None
+        raise AppStoreError(e.code, UNLOCK_MESSAGES.get(e.code, otherwise)) from None
+
+
+async def change_passphrase(old: str, new: str) -> None:
+    await _with_passphrase("/passphrase", "The App Store container couldn't change its passphrase.", old=old, new=new)
+
+
+async def unlock(passphrase: str, old: str = "") -> str:
+    """old: the vault's passphrase, if it still has another one. It then moves to this one first.
+    Returns something to tell the user, if there is anything."""
+    note = ""
+    if old:
+        try:
+            await change_passphrase(old, passphrase)
+        except AppStoreError as e:
+            if e.code != "no_route":
+                raise
+            # a container from before it could do this
+            passphrase, note = old, "Unlocked. Update the App Store container, or it will keep asking for its old passphrase."
+    await _with_passphrase("/unlock", UNLOCK_FAILED, passphrase=passphrase)
+    return note
 
 
 def bundle_for(app: dict) -> str:
@@ -176,9 +197,9 @@ def chosen(inputs: dict) -> dict[str, str | None]:
 
 
 def reset() -> None:
-    """At startup: a lock for this server's event loop."""
-    global _one
-    _one = asyncio.Lock()
+    """At startup: locks for this server's event loop."""
+    global _one, one_change
+    _one, one_change = asyncio.Lock(), asyncio.Lock()
 
 
 async def _ask(client, bundle, version_id, acquire) -> str:
@@ -216,7 +237,7 @@ async def _wait(client, remote) -> None:
                 await asyncio.sleep(PAUSE)
                 continue
             # a job the companion no longer knows is a 404 with no error of its own
-            raise AppStoreError("lost") if e.code == "failed" else e
+            raise AppStoreError("lost") if e.code in ("no_route", "failed") else e
         if r.get("state") == "ready":
             return
         if r.get("state") == "failed":

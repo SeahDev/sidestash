@@ -1,4 +1,5 @@
 """The container's state: the vault, one slot for work, one fetched app at a time."""
+import contextlib
 import json
 import logging
 import re
@@ -113,12 +114,21 @@ class Service:
     def setup(self, passphrase: str) -> None:
         self._take()
         try:
-            self._only_memory()
-            self._finish_cleaning()
-            self.vault.create(passphrase, {"keyring-pass": secrets.token_hex(32).encode()})
-            self.lock_at = time.monotonic() + self.lock_after
+            self._open(self.vault.create, passphrase, {"keyring-pass": secrets.token_hex(32).encode()})
         finally:
             self.slot.release()
+
+    def _open(self, action, *args) -> None:
+        self._only_memory()
+        self._finish_cleaning()
+        try:
+            action(*args)
+        except BaseException:       # it may have stopped halfway: auto_lock clears what's left
+            self.unclean = not self.vault.unlocked      # before looking, which can fail too
+            with contextlib.suppress(OSError):
+                self.unclean = self.unclean and any(self.home.iterdir())
+            raise
+        self.lock_at = time.monotonic() + self.lock_after
 
     def _only_memory(self) -> None:
         if not in_memory(self.home):
@@ -129,21 +139,31 @@ class Service:
         try:
             if self.vault.unlocked and not self._time_up():
                 return              # and no extra time: the passphrase wasn't checked
-            self._only_memory()
-            self._finish_cleaning()
-            if time.monotonic() < self.retry_at:
-                raise VaultError("Too many wrong tries. Wait a minute and try again.", "too_many_tries")
-            try:
-                self.vault.unlock(passphrase)
-                self.wrong = 0
-                self.lock_at = time.monotonic() + self.lock_after
-            except VaultError:
+            self._open(self._try, self.vault.unlock, passphrase)
+        finally:
+            self.slot.release()
+
+    def change_passphrase(self, old: str, new: str) -> None:
+        """Locked stays locked, and unlocked stays unlocked for as long as it had left."""
+        self._preempt()
+        try:
+            self._try(self.vault.change, old, new)
+        finally:
+            self.slot.release()
+
+    def _try(self, action, *passphrases: str) -> None:
+        """Do something that needs the passphrase, slowing down wrong ones."""
+        if time.monotonic() < self.retry_at:
+            raise VaultError("Too many wrong tries. Wait a minute and try again.", "too_many_tries")
+        try:
+            action(*passphrases)
+            self.wrong = 0
+        except VaultError as e:
+            if e.code == "wrong_passphrase":
                 self.wrong += 1
                 if self.wrong >= TRIES:
                     self.wrong, self.retry_at = 0, time.monotonic() + PAUSE
-                raise
-        finally:
-            self.slot.release()
+            raise
 
     def lock(self) -> None:
         self.cancel.set()      # stops a running job, which lets go of the slot

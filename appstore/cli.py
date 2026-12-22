@@ -18,6 +18,7 @@ HELP = """Usage: appstore <command>
   login         Sign in to your Apple account
   unlock        Open the vault (it locks after an hour, and after every restart)
   lock          Close the vault now
+  passphrase    Change the vault's passphrase
   status        Show what's set up
   forget        Delete the vault, with the login and UnfairPlay file in it"""
 STATES = {
@@ -48,7 +49,7 @@ def terminal() -> None:
 
 def main(argv: list[str]) -> None:
     cmd = argv[0] if len(argv) == 1 else ""
-    if cmd not in ("setup", "import-model", "login", "unlock", "lock", "status", "forget"):
+    if cmd not in ("setup", "import-model", "login", "unlock", "lock", "passphrase", "status", "forget"):
         sys.exit(HELP)
     os.umask(0o077)
     try:
@@ -75,6 +76,13 @@ def main(argv: list[str]) -> None:
         terminal()
         d.ask("unlock", passphrase=getpass.getpass("Passphrase: "))
         print(STATES[d.ask("status")["state"]])
+    elif cmd == "passphrase":
+        terminal()
+        old, new = getpass.getpass("Current passphrase: "), getpass.getpass("New passphrase: ")
+        if getpass.getpass("Again: ") != new:
+            sys.exit("Those didn't match. Nothing was changed.")
+        d.ask("passphrase", old=old, new=new)
+        print("Changed.")
     elif cmd == "lock":
         d.ask("lock")
         print("Locked.")

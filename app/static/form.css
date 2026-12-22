@@ -1,4 +1,4 @@
-/* The sign-in and unlock pages: one small centred form. */
+/* The sign-in, unlock and password pages: one small centred form. */
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:var(--bg-2);color:var(--text);font:15px/1.47 var(--font);letter-spacing:-.01em}
@@ -15,3 +15,7 @@ button{margin-top:8px;min-height:44px;border:0;border-radius:980px;background:va
 button:hover{background:var(--accent-pressed)}
 button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .err{color:var(--red);font-size:14px;margin:0 0 4px;text-align:center}
+[hidden]{display:none!important}
+button:disabled{opacity:.6;cursor:default}
+input[readonly]{color:var(--text-2)}
+a{color:var(--accent)}

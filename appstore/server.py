@@ -37,6 +37,11 @@ class Unlock(BaseModel):
     passphrase: str = Field(min_length=1, max_length=1024)
 
 
+class Change(BaseModel):
+    old: str = Field(min_length=1, max_length=1024)
+    new: str = Field(min_length=1, max_length=1024)
+
+
 def make_app(service: Service, token: str) -> FastAPI:
     if len(token) < 32:
         raise SystemExit("Set APPSTORE_TOKEN to a random string of at least 32 characters.")
@@ -79,19 +84,26 @@ def make_app(service: Service, token: str) -> FastAPI:
     def status():
         return service.status()
 
-    @app.post("/unlock", dependencies=auth)
-    def unlock(body: Unlock):
-        """The one console command Sidestash may pass on. Wrong tries are slowed the same way."""
+    # The two console commands Sidestash may pass on. Wrong tries are slowed the same way.
+    def with_passphrase(action, *passphrases: str):
         try:
-            service.unlock(body.passphrase)
+            action(*passphrases)
         except VaultError as e:
             return JSONResponse({"error": {"code": e.code, "message": str(e)}}, 409)
         except ToolError:
             raise
         except Exception as e:     # never the text: it could quote the passphrase
-            log.error("unlock failed (%s)", type(e).__name__)
+            log.error("vault command failed (%s)", type(e).__name__)
             raise ToolError("failed") from None
         return service.status()
+
+    @app.post("/unlock", dependencies=auth)
+    def unlock(body: Unlock):
+        return with_passphrase(service.unlock, body.passphrase)
+
+    @app.post("/passphrase", dependencies=auth)
+    def passphrase(body: Change):
+        return with_passphrase(service.change_passphrase, body.old, body.new)
 
     @app.get("/versions", dependencies=auth)
     def versions(bundle_id: str = Query(pattern=BUNDLE), before: str | None = Query(None, pattern=VERSION)):
@@ -140,6 +152,8 @@ class Console(socketserver.StreamRequestHandler):
                         s.setup(msg["passphrase"])
                     elif cmd == "unlock":
                         s.unlock(msg["passphrase"])
+                    elif cmd == "passphrase":
+                        s.change_passphrase(msg["old"], msg["new"])
                     elif cmd == "lock":
                         s.lock()
                     elif cmd == "forget":
