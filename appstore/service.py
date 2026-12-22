@@ -179,7 +179,7 @@ class Service:
     def _finish_cleaning(self) -> None:
         """Before opening the vault: nothing may be left that a later clean-up would still be after."""
         if self.unclean:
-            self._wipe(self.vault.lock)
+            self._wipe(self.vault.lock, keep_failure=True)
 
     def _wipe(self, close, keep_failure: bool = False) -> None:
         """Close the vault and clear every folder a secret or an app could be left in."""
@@ -284,6 +284,8 @@ class Service:
             shutil.rmtree(old, ignore_errors=True)
             raise
         try:
+            if self._time_up():     # checked last, so nothing starts once the vault counts as locked
+                raise ToolError("locked")
             result = tools.ipatool(args, self.home, timeout, self.cancel)
             if not self._whole(live, old):
                 raise ToolError("failed")
@@ -345,12 +347,8 @@ class Service:
                 "next": page[-1] if page and start + PAGE < len(ids) else None}
 
     def _load(self, bundle: str, page: list[str] | None) -> None:
-        def in_time():
-            if self._time_up():
-                raise ToolError("cancelled")
         try:
             if page is None:
-                in_time()
                 r = self._ipatool(["list-versions", "-b", bundle], 180)
                 ids = [str(i) for i in r.get("externalVersionIdentifiers") or [] if re.fullmatch(r"\d{1,20}", str(i))]
                 if not ids:
@@ -360,7 +358,6 @@ class Service:
             for i in page:
                 if i in self.names.get(bundle, {}):
                     continue
-                in_time()
                 r = self._ipatool(["get-version-metadata", "-b", bundle, "--external-version-id", i], 180)
                 self.names = {**self.names, bundle: {**self.names.get(bundle, {}), i: {
                     "version": str(r.get("displayVersion", ""))[:40], "date": str(r.get("releaseDate", ""))[:10]}}}
@@ -368,7 +365,7 @@ class Service:
             tmp.write_text(json.dumps(self.names))
             tmp.replace(self.names_path)
         except ToolError as e:
-            if e.code != "cancelled":
+            if e.code not in ("cancelled", "locked"):
                 self.version_errors[bundle] = e.code
         except Exception as e:
             log.error("version lookup failed (%s)", type(e).__name__)

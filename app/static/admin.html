@@ -1287,7 +1287,7 @@ document.addEventListener("click", async e => {
   if(act==="toggle") return !p?.open ? openPicker(key) : running(p) ? undefined : closePicker(key);
   if(act==="close") return closePicker(key);
   if(act==="get") return getApp(key);
-  if(act==="check"){ p.status = null; p.error = ""; draw(key); return checkStatus(key) }
+  if(act==="check"){ p.status = null; p.error = p.listError = ""; draw(key); return checkStatus(key) }
   if(act==="older"){ if(!p.listError){ p.before = p.next; p.next = null } return listVersions(key) }
   const id = act==="cancel" ? p.job?.id : p.status?.running?.id;
   btn.disabled = true;

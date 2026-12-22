@@ -180,17 +180,19 @@ class ServiceTests(Base):
         s.lock_after = 0; s.lock_at = 0; s.auto_lock(); self.assertEqual(s.state(), "ready")
 
     def test_download_outlives_the_time_limit(self):
-        s = self.ready(); job = s.fetch("a.b", None, False); s.lock_at = 0; s.auto_lock()
-        self.assertEqual(self.finish(s, job)["state"], "ready"); s.auto_lock(); self.assertTrue(s.file(job["id"]).is_file())
+        s = self.ready(); real = tools.ipatool
+        def running(*a): s.lock_at = 0; s.auto_lock(); self.assertTrue(s.vault.unlocked); return real(*a)
+        with mock.patch.object(tools, "ipatool", running): job = self.finish(s, s.fetch("a.b", None, False))
+        self.assertEqual((job["state"], s.state()), ("ready", "locked")); s.auto_lock(); self.assertTrue(s.file(job["id"]).is_file())
         s.remove(job["id"]); s.auto_lock(); self.assertFalse(s.vault.unlocked)
 
     def test_version_lookup_stops_when_the_time_is_up(self):
-        s = self.ready(); real, calls = s._ipatool, []
-        def slow(args, timeout):
-            calls.append(args[0]); r = real(args, timeout)
+        s = self.ready(); real, calls = tools.ipatool, []
+        def slow(args, *a):
+            calls.append(args[0]); r = real(args, *a)
             if len(calls) == 2: s.lock_at = 0
             return r
-        with mock.patch.object(s, "_ipatool", slow):
+        with mock.patch.object(tools, "ipatool", slow):
             s.versions("a.b", None)
             for _ in range(100):
                 if not s.slot.locked(): break
@@ -201,6 +203,14 @@ class ServiceTests(Base):
         def late(*a): take(*a); s.lock_at = 0
         with mock.patch.object(s, "_take", late), self.assertRaises(ToolError): s.versions("a.b", None)
         self.assertFalse(s.slot.locked()); self.assertIsNone(s.loading)
+
+    def test_nothing_starts_if_the_time_runs_out_during_the_backup(self):
+        s = self.ready(); before = (s.home / ".ipatool/account").read_text(); real = service_mod.shutil.copytree
+        def slow(*a, **k): real(*a, **k); s.lock_at = 0
+        with mock.patch.object(service_mod.shutil, "copytree", slow), mock.patch.object(tools, "ipatool") as launched:
+            job = self.finish(s, s.fetch("a.b", None, False))
+        launched.assert_not_called(); self.assertEqual(job["error"]["code"], "locked")
+        self.assertEqual((s.home / ".ipatool/account").read_text(), before)
 
     def test_failed_cleanup_is_tried_again(self):
         s = self.ready(); s.lock_at = 0
@@ -214,7 +224,8 @@ class ServiceTests(Base):
     def test_auto_lock_keeps_the_reason_a_download_failed(self):
         s = self.ready(); s.job = {"id": "x", "state": "failed", "error": {"code": "needs_login"}}; s.lock_at = 0
         s.auto_lock(); self.assertFalse(s.vault.unlocked); self.assertEqual(s.find("x")["error"]["code"], "needs_login")
-        s.unlock(PASS); s.lock(); self.assertIsNone(s.job)
+        s.unlock(PASS); self.assertIsNotNone(s.find("x")); s.lock(); self.assertIsNone(s.job)
+        s.job = {"id": "x", "state": "failed", "error": None}; s.unclean = True; s.unlock(PASS); self.assertIsNotNone(s.find("x"))
 
     def test_failed_login_keeps_session(self):
         s = self.ready(); before = (s.home / ".ipatool/cookies").read_text()
