@@ -33,7 +33,7 @@ TRANSPORT = None                 # tests put a fake companion here
 TIMEOUT = httpx.Timeout(30, connect=5)
 PAUSE = 2                        # seconds between polls
 LIMIT = 90 * 60                  # longest one fetch may take
-BUSY_TRIES = 30                  # the companion may be looking up versions, or letting go of the last job
+BUSY_TRIES = 900                 # half an hour: the companion may be finishing something else first
 LOST_TRIES = 15                  # polls in a row that may fail before giving up
 BUNDLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,154}")
 VERSION = re.compile(r"[0-9]{1,20}")
@@ -190,9 +190,16 @@ async def _ask(client, bundle, version_id, acquire) -> str:
     """Start the companion's job and return its ID."""
     body = {"bundle_id": bundle, "version_id": version_id, "acquire": acquire}
     for attempt in range(BUSY_TRIES):
+        asking = asyncio.ensure_future(_call(client, "POST", "/fetch", json=body))
         try:
-            remote = str((await _call(client, "POST", "/fetch", json=body)).get("id"))
+            remote = str((await asyncio.shield(asking)).get("id"))
             break
+        except asyncio.CancelledError:      # wait for its answer, or the job would run on unknown to anyone
+            try:
+                await _call(client, "DELETE", f"/jobs/{(await asking).get('id')}")
+            except AppStoreError:
+                pass
+            raise
         except AppStoreError as e:
             if e.code != "busy" or attempt == BUSY_TRIES - 1:
                 raise

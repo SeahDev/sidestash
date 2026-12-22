@@ -110,7 +110,7 @@ async def start_build(bundle_id: str, inputs: dict, base: str = "", acquire: boo
                 raise BuildError(vault["message"])
             locked = vault["state"] == "locked"
         if wants:
-            build.update(status="locked" if locked else "getting", waited=locked, base=base, acquire=acquire,
+            build.update(status="locked" if locked else "getting", vault="locked" if locked else None, base=base, acquire=acquire,
                          bundle=appstore.bundle_for(app), links=links)
     except appstore.AppStoreError as e:
         raise BuildError(str(e)) from None
@@ -147,13 +147,13 @@ async def _get_apps(build: dict) -> None:
             misses = misses + 1 if vault["state"] == "unreachable" else 0
             if vault["state"] == "locked" or (waiting and 0 < misses < MAX_MISSES):   # it may be restarting
                 if not waiting:
-                    _set(build, status="locked", waited=True)
+                    _set(build, status="locked", vault="locked")
                 await asyncio.sleep(UNLOCK_POLL)
                 continue
             if vault["state"] != "ready":
                 raise appstore.AppStoreError(vault["state"], vault["message"])
             if build["status"] != "getting":
-                _set(build, status="getting")
+                _set(build, status="getting", vault="unlocked")
             job_for, job = build.get("remote") or (None, None)
             resume = job if job_for == name else None
             try:
@@ -187,9 +187,9 @@ async def _dispatch(build: dict) -> None:
             r = await c.post(f"{API}/repos/{fork}/actions/workflows/{wf}/dispatches",
                              json={"ref": build["ref"], "inputs": {**build["inputs"], **build.get("links", {})},
                                    "return_run_details": True})
-        except (httpx.ConnectError, httpx.ConnectTimeout):
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
             _set(build, pending=True)     # GitHub never heard of it
-            raise
+            raise BuildError(friendly(e)) from None
         except httpx.TransportError as e:
             r = None
             log.warning("build %s: no answer from GitHub (%s), looking for its run", build["id"], type(e).__name__)
@@ -297,11 +297,12 @@ async def _find_run(c: httpx.AsyncClient, build: dict) -> dict | None:
            for b in store.data["builds"] if b is not build):
         return None     # a new run may be that build's, and GitHub is about to say so
     after = build.get("after_run_id")
+    branch = re.sub(r"^refs/(heads|tags)/", "", build.get("ref") or "")     # not saved by older versions
     # Without a run ID from before the dispatch, match by time, allowing for the
     # server's clock running a couple of minutes ahead of GitHub's.
     since = _sent(build) - dt.timedelta(minutes=2)
     for run in sorted(r.json().get("workflow_runs", []), key=lambda x: x["id"]):
-        if run["id"] in claimed or run.get("head_branch") not in (None, build["ref"].removeprefix("refs/heads/")):
+        if run["id"] in claimed or (branch and run.get("head_branch") not in (None, branch)):
             continue
         if run.get("created_at") and _parse(run["created_at"]) > _sent(build) + NO_RUN:
             continue     # started long after this build asked for one

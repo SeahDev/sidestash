@@ -552,10 +552,10 @@ const buildRef = b => (b && b.ref) || S.build_defaults?.ref || "main";
 const fromStore = b => Object.values(b.inputs||{}).some(v=>String(v).startsWith("appstore:"));
 function buildSteps(b){
   const a = S.apps[b.bundleIdentifier] || {}, store = fromStore(b), failed = b.status==="failed";
-  const names = [...(b.waited ? ["Unlock the App Store vault"] : []),
+  const names = [...(b.vault ? ["Unlock the App Store vault"] : []),
     ...(store ? [`Get ${baseName(a)}${b.got?" "+b.got:""}`] : []), "Build on GitHub", "Publish to the source"];
   const build = names.length - 2;
-  const at = b.status==="done" ? names.length : b.pending ? (b.waited && b.status!=="locked" ? 1 : 0) + (failed && b.got ? 1 : 0) : b.status==="importing" || (failed && b.conclusion==="success") ? build+1 : build;
+  const at = b.status==="done" ? names.length : b.pending ? (b.vault==="unlocked" ? 1 : 0) + (failed && b.got ? 1 : 0) : b.status==="importing" || (failed && b.conclusion==="success") ? build+1 : build;
   return {names, at, failed};
 }
 function stepsList(b){
@@ -616,13 +616,21 @@ function lockup(a, kind){
 const openForms = () => $$("[data-runform], #actions").map(f=>[f.id ? view : $("[data-kind]", f.closest(".lockup")).dataset.kind + f.dataset.runform, f]);
 const formFields = f => $$("[data-in], [data-f], details", f).filter(el=>!el.closest("[data-appfield]"))
   .map(el=>[el.dataset.in || el.dataset.f || el.tagName, el]);
+const formValue = el => el.type==="checkbox" ? String(el.checked) : el.value;
+// only what you changed is carried over, so a new release or a reloaded workflow can still fill in the rest
+const wasEdited = el => el.type==="checkbox" ? el.checked!==el.defaultChecked
+  : el.options ? el.selectedIndex!==Math.max(0, [...el.options].findIndex(o=>o.defaultSelected)) : el.value!==el.defaultValue;
 const readForms = () => openForms().map(([k,f])=>[k, formFields(f).map(([name,el])=>
-  [name, {value:el.value, checked:el.checked, open:el.open, focused:el===document.activeElement}])]);
+  [name, {open:el.open, focused:el===document.activeElement, ...(el.tagName!=="DETAILS" && wasEdited(el) && {value:formValue(el)})}])]);
 function fillForms(kept){
   const forms = new Map(kept);
   openForms().forEach(([k,f])=>{ const was = new Map(forms.get(k));
     formFields(f).forEach(([name,el])=>{ const old = was.get(name); if(!old) return;
-      if(el.tagName==="DETAILS") el.open = old.open; else { el.value = old.value; el.checked = old.checked }
+      if(el.tagName==="DETAILS") el.open = old.open;
+      else if(old.value!==undefined){
+        if(el.type==="checkbox") el.checked = old.value==="true";
+        else if(!el.options || [...el.options].some(o=>o.value===old.value)) el.value = old.value;
+      }
       if(old.focused) el.focus() }) });
 }
 function renderKeeping(){ const kept = readForms(); render(); fillForms(kept) }
@@ -753,9 +761,9 @@ const isPinned = v => /^appstore:\d/.test(v);
 const baseName = a => a.base_app_name || a.appstore?.trackName || "the app";
 function appInputs(list){   // which inputs want an .ipa, going by their name and description, and other links
   list = list.filter(i=>!i.type || i.type==="string");
-  const text = i => `${i.name} ${i.description||""}`;
   const links = list.filter(i=>/url|link/i.test(i.name) || /\b(url|link)\b/i.test(i.description||""));
-  const ipa = links.filter(i=>/(^|[^a-z])ipa([^a-z]|$)|ipa_?url|decrypted/i.test(text(i)));
+  const about = key => links.filter(i=>/(^|[^a-z])ipa([^a-z]|$)|ipa_?url|decrypted/i.test(i[key]||""));
+  const named = about("name"), ipa = named.length ? named : about("description");   // "the .deb to put in the IPA" isn't one
   return {apps: ipa.map(i=>i.name), links: ipa.length ? [] : links.map(i=>i.name)};
 }
 const deadUpload = v => /\/base\/[\w-]{20,}\//.test(v) && v.startsWith(S.public_url) && !(S.uploads||[]).some(u=>u.url===v);

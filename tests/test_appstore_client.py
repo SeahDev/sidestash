@@ -385,8 +385,66 @@ class AppStoreTests(unittest.TestCase):
         self.assertIn("_21.2.1.ipa", self.sent[0]["ipa_url_2"])
 
     def test_uploads_from_before_the_private_mark_stay_hidden(self):
-        store_mod.store.data["uploads"] = [{"id": "x", "token": "OLDTOKEN", "filename": "a.ipa", "stored": "x", "added_ts": time.time()}]
-        self.assertNotIn("OLDTOKEN", self.client.get("/api/state").text)
+        old = {"stored": "x", "added_ts": time.time(), "bundleIdentifier": "com.a", "version": "1.0"}
+        store_mod.store.data["uploads"] = [{**old, "id": "x", "token": "FETCHED", "filename": "com.a_1.0.ipa"},
+                                           {**old, "id": "y", "token": "UPLOADED", "filename": "mine.ipa"}]
+        store_mod.store.migrate()
+        state = self.client.get("/api/state").text
+        self.assertNotIn("FETCHED", state)
+        self.assertIn("UPLOADED", state)      # your own still works after the update
+
+    def test_runs_match_a_tag_and_builds_saved_without_a_branch(self):
+        self.dispatch = lambda r: httpx.Response(204)
+        config = store_mod.store.data["apps"]["com.example.tweak"]["build"]
+        run = {"html_url": "u", "status": "queued", "head_branch": "v1.0", "created_at": builds.now_iso()}
+        config["ref"] = "refs/tags/v1.0"
+        build = self.start()
+        self.until(build, "queued")
+        self.runs = [{**run, "id": 42}]
+        self.assertEqual(self.until(build, "in_progress")["run_id"], 42)
+        self.runs = []
+        build = self.start()
+        self.until(build, "queued")
+        del store_mod.store.find_build(build)["ref"]
+        self.runs = [{**run, "id": 43}]
+        for _ in range(500):
+            if store_mod.store.find_build(build)["run_id"]:
+                break
+            time.sleep(0.01)
+        self.assertEqual(store_mod.store.find_build(build)["run_id"], 43)
+
+    def test_github_out_of_reach_says_so(self):
+        def down(request):
+            raise httpx.ConnectError("", request=request)
+        self.dispatch = down
+        r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": "https://a.example/a.ipa"}})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("reach GitHub", r.json()["detail"])
+
+    def test_cancel_while_asking_the_companion_leaves_nothing_running(self):
+        real, asked = appstore._call, []
+        async def slow(client, method, path, **kw):
+            reply = await real(client, method, path, **kw)
+            if path == "/fetch":
+                asked.append(1)
+                await appstore.asyncio.sleep(0.2)      # the job runs, but its answer is still on the way
+            return reply
+        with patch.object(appstore, "_call", slow):
+            build = self.start()
+            while not asked:
+                time.sleep(0.005)
+            self.assertEqual(self.call("POST", f"/api/builds/{build}/cancel").status_code, 200)
+        self.assertEqual(self.fake.state.jobs, {})
+        self.assertEqual(self.sent, [])
+
+    def test_a_wait_that_ends_locked_never_counts_as_unlocked(self):
+        self.fake.state.mode = "locked"
+        build = self.start()
+        self.call("POST", f"/api/builds/{build}/cancel")
+        self.assertEqual(store_mod.store.find_build(build)["vault"], "locked")
+        build = self.start()
+        self.fake.state.mode = "ready"
+        self.assertEqual(self.until(build, "in_progress")["vault"], "unlocked")
 
     def test_run_that_never_appears(self):
         self.dispatch = lambda r: httpx.Response(204)
