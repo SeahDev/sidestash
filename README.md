@@ -156,13 +156,13 @@ GitHub token **Contents: Read and write** on that repo as well. Pins marked
 
 ## Get apps from the App Store (optional)
 
-Many builds need a decrypted .ipa of the original app. With this, a build can start from
-**Latest from the App Store** (or an older version you choose): Sidestash downloads the app your
-Apple account has, decrypts it, and passes it to the build. If the vault is locked, the build waits
-until you unlock it. If the app isn't on your account yet, it asks before adding it. Use it only for
-apps you have a right to, and keep the decrypted
-files to yourself. It uses [ipatool](https://github.com/majd/ipatool) and
-[UnfairPlay](https://github.com/DrWhax/unfairplay), and needs an Intel or AMD server.
+Many builds need a decrypted .ipa of the original app. With this, a build can start from **Latest
+from the App Store** (or an older version you choose): Sidestash downloads the app your Apple
+account has, decrypts it, and passes it to the build. If the vault is locked, the build waits until
+you unlock it. If the app isn't on your account yet, it asks before adding it. Use it only for apps
+you have a right to, and keep the decrypted files to yourself. It uses
+[ipatool](https://github.com/majd/ipatool) and [UnfairPlay](https://github.com/DrWhax/unfairplay),
+and needs an Intel or AMD server.
 
 The Apple login never goes into Sidestash. It's kept by a second container,
 `sidestash-appstore`, which has no ports and no web page. Consider using a separate Apple
@@ -215,12 +215,12 @@ Back in the Console, run `appstore login` and sign in. The first time can take a
 starts nothing new. The unlocked files are cleared within a minute of that, or of any running
 download, version lookup or sign-in ending (a finished download that Sidestash doesn't collect is
 dropped after 30 minutes).
-To change the hour, set **Lock after (minutes)** on the container. Unlock it
-at `https://YOUR-SIDESTASH/unlock` (a waiting build links there), or run `appstore unlock` in
-its Console. In a password manager, save the passphrase as its own login for your Sidestash address
-with the username `app-store-vault`. Password managers go by address, not page, so they may offer
-your dashboard login there too: pick the vault's. Only getting an app from the App Store needs it. The source,
-installs, uploads and other builds keep working while it's locked, stopped or removed.
+To change the hour, set **Lock after (minutes)** on the container. Unlock it at
+`https://YOUR-SIDESTASH/unlock` (a waiting build links there), or run `appstore unlock` in its
+Console. In a password manager, save the passphrase as its own login for your Sidestash address with
+the username `app-store-vault`. Password managers go by address, not page, so they may offer your
+dashboard login there too: pick the vault's. Only getting an app from the App Store needs it. The
+source, installs, uploads and other builds keep working while it's locked, stopped or removed.
 
 | Command | What it does |
 |---|---|

@@ -167,7 +167,7 @@ def chosen(inputs: dict) -> dict[str, str | None]:
     """The inputs that ask for an App Store app, with the version ID (None: the latest)."""
     out = {}
     for name, value in inputs.items():
-        if str(value).strip().startswith("appstore:"):
+        if wanted({name: value}):
             m = CHOICE.fullmatch(str(value).strip())
             if not m:
                 raise AppStoreError("bad_version", "That App Store version doesn't look right. Choose it again.")

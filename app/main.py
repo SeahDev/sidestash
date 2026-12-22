@@ -776,11 +776,16 @@ async def load_workflow(bundle_id: str):
     return cfg["schema"]
 
 
+def _check_apple_use(request: Request, inputs: dict) -> None:
+    """Building from the App Store acts on the Apple account, so the upload token isn't enough."""
+    if appstore.wanted(inputs):
+        require_dashboard(request)
+
+
 @app.post("/api/apps/{bundle_id}/build", dependencies=[admin])
 async def start_build(bundle_id: str, request: Request):
     inputs = (await request.json()).get("inputs") or {}
-    if appstore.wanted(inputs):
-        require_dashboard(request)
+    _check_apple_use(request, inputs)
     try:
         return _public(await builds.start_build(bundle_id, inputs, base_url(request)))
     except builds.BuildError as e:
@@ -790,8 +795,7 @@ async def start_build(bundle_id: str, request: Request):
 @app.post("/api/builds/{build_id}/rerun", dependencies=[admin])
 async def rerun_build(build_id: str, request: Request, acquire: bool = False):
     """acquire: the app isn't on the Apple account yet, and may be added if it's free."""
-    if appstore.wanted((store.find_build(build_id) or {}).get("inputs") or {}):
-        require_dashboard(request)
+    _check_apple_use(request, (store.find_build(build_id) or {}).get("inputs") or {})
     try:
         return _public(await builds.retry_build(build_id, base_url(request), acquire))
     except builds.BuildError as e:

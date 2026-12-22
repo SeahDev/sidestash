@@ -469,6 +469,13 @@ class AppStoreTests(unittest.TestCase):
         self.assertEqual(self.sent[0]["ipa_url"], "https://example.com/a.ipa")
         self.assertEqual(self.fake.state.log, [])
 
+    def test_refused_run_of_your_own_link_is_reported_at_once(self):
+        self.dispatch = lambda r: httpx.Response(422, json={"message": "no such branch"})
+        r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": "https://a.example/a.ipa"}})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("no such branch", r.json()["detail"])
+        self.assertEqual(store_mod.store.data["builds"], [])
+
     def test_update_check_asks_the_app_store(self):
         asked = []
         async def refresh(app):

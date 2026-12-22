@@ -396,7 +396,7 @@ async function api(path, opts={}){
   if(!r.ok){ let m = r.statusText; try{ m = (await r.json()).detail || m }catch{} throw Object.assign(new Error(m), {status: r.status}) }
   return r.json();
 }
-async function load(){ S = await api("/api/state"); render(); }
+async function load(){ S = await api("/api/state"); renderKeeping(); }
 function setView(v){ view = v; localStorage.setItem("view", v); render(); window.scrollTo(0,0); }
 
 const vnum = v => (v.version.match(/\d+/g)||[]).map(Number);
@@ -614,21 +614,23 @@ function lockup(a, kind){
 /* What's typed in the open forms, so a redraw or a visit to the unlock page doesn't lose it.
    What's picked for an app is kept in picks instead. */
 const openForms = () => $$("[data-runform], #actions").map(f=>[f.id ? view : $("[data-kind]", f.closest(".lockup")).dataset.kind + f.dataset.runform, f]);
-const formFields = f => $$("[data-in], [data-f], details", f).filter(el=>!el.closest("[data-appfield]"));
-const readForms = () => openForms().map(([k,f])=>[k, formFields(f).map(el=>[el.value, el.checked, el.open, el===document.activeElement])]);
+const formFields = f => $$("[data-in], [data-f], details", f).filter(el=>!el.closest("[data-appfield]"))
+  .map(el=>[el.dataset.in || el.dataset.f || el.tagName, el]);
+const readForms = () => openForms().map(([k,f])=>[k, formFields(f).map(([name,el])=>
+  [name, {value:el.value, checked:el.checked, open:el.open, focused:el===document.activeElement}])]);
 function fillForms(kept){
-  const old = new Map(kept);
-  openForms().forEach(([k,f])=>{ const was = old.get(k), now = formFields(f); if(was?.length!==now.length) return;
-    now.forEach((el,n)=>{ const [value, checked, open, focused] = was[n];
-      if(el.tagName==="DETAILS") el.open = open; else { el.value = value; el.checked = checked }
-      if(focused) el.focus() }) });
+  const forms = new Map(kept);
+  openForms().forEach(([k,f])=>{ const was = new Map(forms.get(k));
+    formFields(f).forEach(([name,el])=>{ const old = was.get(name); if(!old) return;
+      if(el.tagName==="DETAILS") el.open = old.open; else { el.value = old.value; el.checked = old.checked }
+      if(old.focused) el.focus() }) });
 }
 function renderKeeping(){ const kept = readForms(); render(); fillForms(kept) }
 function wireHome(){
   $$("[data-toggle-run]").forEach(btn=>btn.onclick=()=>{
     const key = btn.dataset.toggleRun;
     openRuns.has(key) ? openRuns.delete(key) : openRuns.add(key);
-    render();
+    renderKeeping();
   });
   $$("[data-run]").forEach(btn=>btn.onclick=async()=>{
     const id = btn.dataset.run, root = btn.closest("[data-runform]");
@@ -915,8 +917,7 @@ function schemaInputs(b, a, kind){
 async function loadWorkflow(appId, quiet=false){
   try{ await api(`/api/apps/${appId}/workflow`, {method:"POST"}); delete wfErrors[appId]; if(!quiet) toast("Inputs loaded from the workflow") }
   catch(e){ wfErrors[appId] = e.message; if(!quiet) toast(e.message,true) }
-  if(!quiet) return load();
-  S = await api("/api/state"); renderKeeping();
+  return load();
 }
 function forkLine(a, withButton=true){
   const u = a.upstream || {}, f = u.fork;

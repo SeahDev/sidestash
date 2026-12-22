@@ -38,6 +38,10 @@ class BuildError(Exception):
     pass
 
 
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
 def _parse(ts: str) -> dt.datetime:
     return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
@@ -89,7 +93,7 @@ async def start_build(bundle_id: str, inputs: dict, base: str = "", acquire: boo
     clean_inputs = {k: str(v) for k, v in inputs.items() if str(v).strip() != ""}
     build = {
         "id": new_id(), "bundleIdentifier": bundle_id, "fork": fork, "workflow": wf, "ref": ref,
-        "status": "queued", "pending": True, "conclusion": None, "run_id": None, "run_url": None,
+        "status": "starting", "pending": True, "conclusion": None, "run_id": None, "run_url": None,
         "started": now_iso(), "updated": now_iso(), "imported": [], "error": None, "inputs": clean_inputs,
     }
     try:
@@ -110,11 +114,16 @@ async def start_build(bundle_id: str, inputs: dict, base: str = "", acquire: boo
                          bundle=appstore.bundle_for(app), links=links)
     except appstore.AppStoreError as e:
         raise BuildError(str(e)) from None
+    store.data["builds"].insert(0, build)
     if not wants:
-        await _dispatch(build)
+        try:
+            await _dispatch(build)
+        except Exception:     # you're told right away, so it needs no place in the history
+            store.data["builds"].remove(build)
+            store.save()
+            raise
 
     cfg["inputs"] = {**cfg.get("inputs", {}), **inputs}  # remember what you last used
-    store.data["builds"].insert(0, build)
     del store.data["builds"][30:]
     store.save()
     watch(build)
@@ -125,13 +134,13 @@ async def _get_apps(build: dict) -> None:
     """Get each App Store app the build asks for, waiting for the vault if it's locked."""
     if build["bundleIdentifier"] not in store.data["apps"]:
         raise BuildError("This app was removed.")
-    bundle = build["bundle"]     # as it was when you started it, even if the app's settings change meanwhile
+    bundle = build.get("bundle")     # as it was when you started it, even if the app's settings change meanwhile
     links = build.setdefault("links", {})     # a restored backup has none
     give_up = _parse(build["started"]) + TIMEOUT
     for name, version_id in appstore.chosen(build["inputs"]).items():
         misses = 0
         while not uploads.usable(links.get(name, "")):
-            if build["status"] == "locked" and dt.datetime.now(dt.timezone.utc) > give_up:
+            if build["status"] == "locked" and _now() > give_up:
                 raise BuildError("The App Store vault wasn't unlocked in time.")
             vault = await appstore.status()
             waiting = build["status"] == "locked"
@@ -310,7 +319,7 @@ async def _watch(build: dict):
             _set(build, status="queued")
         async with httpx.AsyncClient(timeout=60, headers=gh_headers(), follow_redirects=True) as c:
             misses = 0
-            while _sent(build) + TIMEOUT > dt.datetime.now(dt.timezone.utc):
+            while _sent(build) + TIMEOUT > _now():
                 try:
                     if build["run_id"]:
                         r = await c.get(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}")
@@ -332,7 +341,7 @@ async def _watch(build: dict):
                 if not build["run_id"]:
                     if run:
                         _set(build, run_id=run["id"], run_url=run["html_url"], status=run["status"])
-                    elif _sent(build) + NO_RUN < dt.datetime.now(dt.timezone.utc):
+                    elif _sent(build) + NO_RUN < _now():
                         raise BuildError("GitHub never listed a run for this build. Check its Actions page before you try again.")
                 else:
                     if run["status"] != "completed":
