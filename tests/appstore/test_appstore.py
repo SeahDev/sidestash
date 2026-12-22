@@ -302,7 +302,7 @@ class ApiTests(Base):
         s = self.ready(); c = TestClient(make_app(s, TOKEN)); ok = {"Authorization": "Bearer " + TOKEN}
         self.assertEqual(c.get("/healthz").json(), {"ok": True})
         for h in ({}, {"Authorization": "Bearer nope"}, {"Authorization": TOKEN}):
-            for m, u in (("GET", "/status"), ("GET", "/versions?bundle_id=a.b"), ("POST", "/fetch"), ("GET", "/jobs/x"), ("GET", "/jobs/x/ipa"), ("DELETE", "/jobs/x")):
+            for m, u in (("GET", "/status"), ("POST", "/unlock"), ("GET", "/versions?bundle_id=a.b"), ("POST", "/fetch"), ("GET", "/jobs/x"), ("GET", "/jobs/x/ipa"), ("DELETE", "/jobs/x")):
                 self.assertEqual(c.request(m, u, headers=h).status_code, 401, u)
         for body in ({"bundle_id": "--purchase"}, {"bundle_id": "a b"}, {"bundle_id": "a.b\n"}, {"bundle_id": "a.b", "version_id": "1;2"}, {}):
             self.assertEqual(c.post("/fetch", json=body, headers=ok).status_code, 422, body)
@@ -312,6 +312,19 @@ class ApiTests(Base):
         self.assertEqual(c.get(u, headers=ok).json()["state"], "ready"); self.assertEqual(c.get(u + "/ipa", headers=ok).content[:2], b"PK")
         c.delete(u, headers=ok); self.assertEqual(c.get(u, headers=ok).status_code, 404); self.assertEqual(list(s.work.iterdir()), [])
         s.lock(); self.assertEqual(c.post("/fetch", json={"bundle_id": "a.b"}, headers=ok).status_code, 423)
+
+    def test_unlock(self):
+        s = self.ready(); s.lock(); c = TestClient(make_app(s, TOKEN), headers={"Authorization": "Bearer " + TOKEN})
+        go = lambda p: c.post("/unlock", json={"passphrase": p})
+        for bad in ("", "x" * 1025, 5, None): self.assertEqual(go(bad).status_code, 422)
+        r = c.post("/unlock", content=b'{"passphrase": "hush\\ud800"}', headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 422); self.assertNotIn("hush", r.text)
+        with mock.patch.object(s, "unlock", side_effect=RuntimeError(PASS)), self.assertLogs("appstore", "ERROR") as logs: r = go(PASS)
+        self.assertEqual(r.json()["error"]["code"], "failed"); self.assertNotIn(PASS, r.text + "".join(logs.output))
+        with s.slot: self.assertEqual((go(PASS).status_code, go(PASS).json()["error"]["code"]), (409, "busy"))
+        for _ in range(5): r = go("nope nope nope"); self.assertEqual(r.status_code, 409); self.assertIn("Wrong", r.text); self.assertNotIn("nope", r.text)
+        self.assertIn("Too many", go(PASS).text); self.assertEqual(s.state(), "locked")
+        s.retry_at = 0; self.assertEqual(go(PASS).json()["state"], "ready"); self.assertEqual(go(PASS).status_code, 200)
 
 
 class ConsoleTests(Base):

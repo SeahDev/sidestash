@@ -33,6 +33,10 @@ class Fetch(BaseModel):
     acquire: bool = False
 
 
+class Unlock(BaseModel):
+    passphrase: str = Field(min_length=1, max_length=1024)
+
+
 def make_app(service: Service, token: str) -> FastAPI:
     if len(token) < 32:
         raise SystemExit("Set APPSTORE_TOKEN to a random string of at least 32 characters.")
@@ -72,6 +76,20 @@ def make_app(service: Service, token: str) -> FastAPI:
 
     @app.get("/status", dependencies=auth)
     def status():
+        return service.status()
+
+    @app.post("/unlock", dependencies=auth)
+    def unlock(body: Unlock):
+        """The one console command Sidestash may pass on. Wrong tries are slowed the same way."""
+        try:
+            service.unlock(body.passphrase)
+        except VaultError as e:
+            return JSONResponse({"error": {"code": "vault", "message": str(e)}}, 409)
+        except ToolError:
+            raise
+        except Exception as e:     # never the text: it could quote the passphrase
+            log.error("unlock failed (%s)", type(e).__name__)
+            raise ToolError("failed") from None
         return service.status()
 
     @app.get("/versions", dependencies=auth)

@@ -412,6 +412,23 @@ async def appstore_status():
     return await appstore.status()
 
 
+@app.post("/api/appstore/unlock", dependencies=[dashboard])
+async def appstore_unlock(request: Request):
+    if not appstore.configured():
+        raise HTTPException(404)
+    try:
+        passphrase = (await request.json())["passphrase"]
+        if not (isinstance(passphrase, str) and 0 < len(passphrase.encode()) <= 1024):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(400, "Type the passphrase.") from None
+    try:
+        await appstore.unlock(passphrase)
+    except appstore.AppStoreError as e:
+        raise HTTPException(409, str(e))   # never 401: the dashboard would sign you out
+    return {"ok": True}
+
+
 @app.get("/api/appstore/versions", dependencies=[dashboard])
 async def appstore_versions(app_id: str, before: str | None = None):
     bundle = _appstore_bundle(app_id)
