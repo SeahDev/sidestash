@@ -1,10 +1,12 @@
 """Tiny JSON-file database. One writer (this process), atomic saves."""
 import asyncio
+import contextlib
 import copy
 import json
 import logging
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -72,6 +74,26 @@ async def save_stream(chunks, path: Path) -> None:
     with open(path, "wb") as f:
         async for chunk in chunks:
             await asyncio.to_thread(f.write, chunk)
+
+
+def write_private(path, text: str) -> None:
+    """Replace a file in one step, so an interrupted save leaves the old one whole."""
+    tmp = path.with_suffix(f".{secrets.token_hex(4)}.tmp")
+    try:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    with contextlib.suppress(OSError):     # it's in place by now; this makes it outlast a power cut
+        d = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
 
 
 def clear_tmp() -> None:

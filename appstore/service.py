@@ -113,12 +113,19 @@ class Service:
     def setup(self, passphrase: str) -> None:
         self._take()
         try:
-            self._only_memory()
-            self._finish_cleaning()
-            self.vault.create(passphrase, {"keyring-pass": secrets.token_hex(32).encode()})
-            self.lock_at = time.monotonic() + self.lock_after
+            self._open(self.vault.create, passphrase, {"keyring-pass": secrets.token_hex(32).encode()})
         finally:
             self.slot.release()
+
+    def _open(self, action, *args) -> None:
+        self._only_memory()
+        self._finish_cleaning()
+        try:
+            action(*args)
+        except BaseException:       # it may have stopped halfway: auto_lock clears what's left
+            self.unclean = not self.vault.unlocked and any(self.home.iterdir())
+            raise
+        self.lock_at = time.monotonic() + self.lock_after
 
     def _only_memory(self) -> None:
         if not in_memory(self.home):
@@ -129,14 +136,7 @@ class Service:
         try:
             if self.vault.unlocked and not self._time_up():
                 return              # and no extra time: the passphrase wasn't checked
-            self._only_memory()
-            self._finish_cleaning()
-            try:
-                self._try(self.vault.unlock, passphrase)
-            except BaseException:       # it may have stopped halfway: auto_lock clears what's left
-                self.unclean = not self.vault.unlocked and any(self.home.iterdir())
-                raise
-            self.lock_at = time.monotonic() + self.lock_after
+            self._open(self._try, self.vault.unlock, passphrase)
         finally:
             self.slot.release()
 
@@ -155,10 +155,11 @@ class Service:
         try:
             action(*passphrases)
             self.wrong = 0
-        except VaultError:
-            self.wrong += 1
-            if self.wrong >= TRIES:
-                self.wrong, self.retry_at = 0, time.monotonic() + PAUSE
+        except VaultError as e:
+            if e.code == "wrong_passphrase":
+                self.wrong += 1
+                if self.wrong >= TRIES:
+                    self.wrong, self.retry_at = 0, time.monotonic() + PAUSE
             raise
 
     def lock(self) -> None:

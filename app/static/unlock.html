@@ -13,10 +13,6 @@
 <style>
 /* @include theme.css */
 /* @include form.css */
-[hidden]{display:none!important}
-button:disabled{opacity:.6;cursor:default}
-input[readonly]{color:var(--text-2)}
-a{color:var(--accent)}
 </style>
 </head>
 <body>
@@ -38,6 +34,7 @@ a{color:var(--accent)}
   const field = form.elements.password, old = form.elements.old;
   const show = (text, locked) => { $("sub").textContent = text; form.hidden = !locked; if (locked) ($("old").hidden ? field : old).focus() };
   const OLD = "The vault still opens with an older passphrase. Enter it once, and your Sidestash password will open it from now on.";
+  const askOld = on => { $("old").hidden = !on; old.required = on; $("sub").textContent = on ? OLD : $("sub").dataset.hint };
   let latest;
   async function check() {
     const mine = latest = {};
@@ -59,13 +56,12 @@ a{color:var(--accent)}
     old.value = "";
     button.disabled = false; button.textContent = "Unlock";
     if (error?.body?.old_needed) {      // the password was right, so it stays filled in
-      $("old").hidden = false; old.required = true;
-      $("sub").textContent = OLD; fail(error.body.detail);
+      askOld(true); fail(error.body.detail);
       return old.focus();
     }
     field.value = "";
-    $("old").hidden = true; old.required = false;      // asked for again only if it's still needed
-    if (error) { $("sub").textContent = $("sub").dataset.hint; fail(error.message); return field.focus() }
+    askOld(false);      // again only if it's still needed
+    if (error) { fail(error.message); return field.focus() }
     if (done.note) return show(done.note, false);
     show("Unlocked.", false);
     location.replace("/admin");     // it opens where you left it, and a waiting update carries on

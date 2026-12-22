@@ -25,7 +25,7 @@ from .enrich import compose_notes
 from .ingest import backfill_ipa_icons, enrich_versions, ingest, refresh_appstore, refresh_ipa_icon, slug
 from .ipa import IPAError, inspect_ipa
 from .source import CATEGORIES, app_category, build_playcover, build_source, category_id
-from .store import DATA_DIR, ICON_DIR, IPA_DIR, TMP_DIR, clear_tmp, new_id, now_iso, repo_name, store
+from .store import DATA_DIR, ICON_DIR, IPA_DIR, TMP_DIR, clear_tmp, new_id, now_iso, repo_name, store, write_private
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)   # it logs whole URLs, and GitHub's download links are signed
@@ -144,7 +144,7 @@ _KEY_FILE = DATA_DIR / "session.key"
 
 
 def _new_key() -> None:
-    password_.write_private(_KEY_FILE, secrets.token_hex(32))
+    write_private(_KEY_FILE, secrets.token_hex(32))
 
 
 def _session_key() -> bytes:
@@ -399,18 +399,18 @@ def unlock_page(request: Request):
         return RedirectResponse("/login", 303)
     if not appstore.configured():
         return RedirectResponse("/admin", 303)
-    # Until a password is chosen here, the vault has a passphrase of its own, and its own
-    # username gives that a separate entry in a password manager.
-    one = password_.is_saved()
-    return page("unlock.html", {"Cache-Control": "no-store"}, user=ADMIN_USER if one else "app-store-vault",
-                label="Password" if one else "Passphrase", hint="Use your Sidestash password." if one else "Unlock it to get apps from the App Store.")
+    if password_.is_saved():
+        values = {"user": ADMIN_USER, "label": "Password", "hint": "Use your Sidestash password."}
+    else:       # the vault has a passphrase of its own, and this username gives it its own entry in a password manager
+        values = {"user": "app-store-vault", "label": "Passphrase", "hint": "Unlock it to get apps from the App Store."}
+    return page("unlock.html", {"Cache-Control": "no-store"}, **values)
 
 
 @app.get("/password")
 def password_page(request: Request):
     if not _signed_in(request):
         return RedirectResponse("/login", 303)
-    return page("password.html", {"Cache-Control": "no-store"}, user=ADMIN_USER, min=str(password_.MIN))
+    return page("password.html", {"Cache-Control": "no-store"}, user=ADMIN_USER, min=str(password_.MIN), max=str(password_.MAX))
 
 
 @app.post("/login")
@@ -567,7 +567,7 @@ async def appstore_unlock(request: Request):
     """passphrase: the dashboard password, or the vault's own until one is chosen here.
     old: the vault's, if it still has another one. It then moves to the dashboard password."""
     one = password_.is_saved()
-    [passphrase], old, note = await _typed(request, "passphrase"), "", ""
+    [passphrase], old = await _typed(request, "passphrase"), ""
     if len(passphrase) > password_.MAX:         # the container's limit too
         raise HTTPException(400, f"Use at most {password_.MAX} characters.")
     if one:
@@ -575,15 +575,7 @@ async def appstore_unlock(request: Request):
             [old] = await _typed(request, "old")
         await _confirm(request, passphrase)
     try:
-        if old:
-            try:
-                await appstore.change_passphrase(old, passphrase)
-            except appstore.AppStoreError as e:
-                if e.code == "outdated":
-                    note, passphrase = str(e), old
-                elif e.code != "wrong_passphrase":      # it may have moved in an earlier try, so see if it opens
-                    raise
-        await appstore.unlock(passphrase)
+        note = await appstore.unlock(passphrase, old)
     except appstore.AppStoreError as e:     # 409, never 401: the dashboard would sign you out
         if e.code == "wrong_passphrase" and one:
             return JSONResponse({"old_needed": True, "detail": "That isn't the vault's old passphrase, or the vault file is damaged." if old else ""}, 409)

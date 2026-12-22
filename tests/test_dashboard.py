@@ -300,7 +300,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.client().get("/api/state", auth=("admin", "pw")).status_code, 401)
 
     def test_choosing_a_password(self):
-        here, other, new = self.signed_in(), self.signed_in(), "a new long password"
+        here, new = self.signed_in(), "a new long password"
         self.assertEqual(here.get("/api/state").json()["password"], "env")
         change = lambda c, **body: c.post("/api/password", json=body)
         for body in ({}, {"current": "pw"}, {"current": "pw", "new": ""}, {"current": "pw", "new": 5}, {"current": "pw", "new": "short"},
@@ -368,13 +368,13 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(self.login(self.client(), "pw"), "wrong")
 
     def test_nothing_changes_unless_old_sign_ins_can_be_ended(self):
-        here, real = self.signed_in(), password.write_private
+        here, real = self.signed_in(), main.write_private
 
         def full(path, text):
             if path == main._KEY_FILE:
                 raise OSError
             real(path, text)
-        with patch.object(password, "write_private", full):
+        with patch.object(main, "write_private", full):
             r = here.post("/api/password", json={"current": "pw", "new": "a new long password"})
         self.assertEqual((r.status_code, password.is_saved()), (500, False))
         self.assertEqual(self.login(self.client(), "pw"), "/admin")
@@ -465,8 +465,8 @@ class DashboardTests(unittest.TestCase):
         with patch.object(main, "FAIL_TOTAL", 5):
             for i in range(5):
                 with patch.object(main, "_client", lambda r: f"10.0.0.{i}"):
-                    c.post("/login", data={"username": "admin", "password": "no"})
-            self.assertEqual(c.post("/login", data={"username": "admin", "password": "pw"}).headers["location"], "/login?error=locked")
+                    self.login(c, "no")
+            self.assertEqual(self.login(c, "pw"), "locked")
             c.cookies.set(main.SESSION_COOKIE, main._new_session())
             self.assertEqual(c.get("/api/state").status_code, 200)
 
@@ -480,7 +480,7 @@ class DashboardTests(unittest.TestCase):
     def test_pages_carry_the_shared_styles(self):
         c = self.client()
         pages = [c.get("/", headers={"Accept": "text/html"}), c.get("/login")]
-        c.post("/login", data={"username": "admin", "password": "pw"})
+        self.login(c, "pw")
         pages += [c.get("/admin"), c.get("/password")]
         for r in pages:
             self.assertEqual(r.status_code, 200)

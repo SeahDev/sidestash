@@ -107,7 +107,7 @@ class VaultTests(Base):
     def test_a_changed_passphrase_stays_changed_if_the_disk_complains_afterwards(self):
         v, new, real = self.make(), "another long passphrase", os.fsync
         def fsync(fd):
-            if os.path.isdir(f"/dev/fd/{fd}") or __import__("stat").S_ISDIR(os.fstat(fd).st_mode): raise OSError
+            if os.path.isdir(fd): raise OSError
             real(fd)
         with mock.patch("os.fsync", fsync), self.assertRaises(OSError): v.change(PASS, new)
         v.save(); v.lock()
@@ -199,6 +199,8 @@ class ServiceTests(Base):
     def test_changing_the_passphrase_leaves_the_time_and_shares_the_limit(self):
         s = self.ready(); at, new = s.lock_at, "another long passphrase"
         s.change_passphrase(PASS, new); self.assertEqual((s.state(), s.lock_at), ("ready", at))
+        for _ in range(6):                                       # not a guess, so never slowed
+            with self.assertRaisesRegex(VaultError, "at least 12"): s.change_passphrase(new, "short")
         s.lock(); s.change_passphrase(new, PASS); self.assertEqual(s.state(), "locked"); self.assertEqual(list(s.home.iterdir()), [])
         for i in range(5):
             with self.assertRaises(VaultError): s.change_passphrase("nope nope nope", new) if i % 2 else s.unlock("nope nope nope")

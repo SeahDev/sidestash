@@ -4,14 +4,13 @@ Until one is chosen in the dashboard, ADMIN_PASSWORD from the environment is use
 file exists, ADMIN_PASSWORD is ignored, so the password isn't readable anywhere. That matters
 because the same password may open the App Store vault. To start over, delete the file.
 """
-import contextlib
 import hashlib
 import json
 import logging
 import os
 import secrets
 
-from .store import DATA_DIR
+from .store import DATA_DIR, write_private
 
 FILE = DATA_DIR / "admin.json"
 FROM_ENV = os.environ.get("ADMIN_PASSWORD", "")
@@ -76,26 +75,6 @@ def fingerprint() -> str:
     if not FROM_ENV:
         raise ValueError
     return FROM_ENV
-
-
-def write_private(path, text: str) -> None:
-    """Replace a file in one step, so an interrupted save leaves the old one whole."""
-    tmp = path.with_suffix(f".{secrets.token_hex(4)}.tmp")
-    try:
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    with contextlib.suppress(OSError):     # it's in place by now; this makes it outlast a power cut
-        d = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(d)
-        finally:
-            os.close(d)
 
 
 def save(password: str) -> None:
