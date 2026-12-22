@@ -10,3 +10,31 @@ services:
     volumes:
       # On Unraid, set DATA_PATH=/mnt/user/appdata/sidestash in .env
       - ${DATA_PATH:-./data}:/data
+
+  # Optional: fetches apps from the App Store. Holds the Apple login, so it's locked down
+  # and has no ports. Start it with: docker compose --profile appstore up -d
+  appstore:
+    profiles: [appstore]
+    build:
+      context: .
+      dockerfile: appstore/Dockerfile
+    platform: linux/amd64
+    image: sidestash-appstore:latest
+    container_name: sidestash-appstore
+    restart: unless-stopped
+    mac_address: ${APPSTORE_MAC:-}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    tmpfs:
+      - /run/appstore:uid=99,gid=100,mode=0700,size=64m
+      - /tmp:uid=99,gid=100,mode=0700,size=256m
+    environment:
+      APPSTORE_TOKEN: ${APPSTORE_TOKEN:-}
+    volumes:
+      # Must belong to 99:100. On Unraid, use /mnt/user/appdata/sidestash-appstore
+      - ${APPSTORE_DATA_PATH:-appstore-data}:/data
+
+volumes:
+  appstore-data:

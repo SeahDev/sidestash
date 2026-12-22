@@ -1,4 +1,5 @@
-# Only app/, requirements.txt and docker-entrypoint.sh go into the image.
+# Only app/, requirements.txt and docker-entrypoint.sh go into the Sidestash image,
+# and only appstore/ into the App Store one.
 # Keep secrets and data out of the build context too.
 .env
 .env.*
