@@ -322,8 +322,8 @@ class ApiTests(Base):
         with mock.patch.object(s, "unlock", side_effect=RuntimeError(PASS)), self.assertLogs("appstore", "ERROR") as logs: r = go(PASS)
         self.assertEqual(r.json()["error"]["code"], "failed"); self.assertNotIn(PASS, r.text + "".join(logs.output))
         with s.slot: self.assertEqual((go(PASS).status_code, go(PASS).json()["error"]["code"]), (409, "busy"))
-        for _ in range(5): r = go("nope nope nope"); self.assertEqual(r.status_code, 409); self.assertIn("Wrong", r.text); self.assertNotIn("nope", r.text)
-        self.assertIn("Too many", go(PASS).text); self.assertEqual(s.state(), "locked")
+        for _ in range(5): r = go("nope nope nope"); self.assertEqual(r.status_code, 409); self.assertEqual(r.json()["error"]["code"], "wrong_passphrase"); self.assertNotIn("nope", r.text)
+        self.assertEqual(go(PASS).json()["error"]["code"], "too_many_tries"); self.assertEqual(s.state(), "locked")
         s.retry_at = 0; self.assertEqual(go(PASS).json()["state"], "ready"); self.assertEqual(go(PASS).status_code, 200)
 
 

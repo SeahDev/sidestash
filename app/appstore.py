@@ -58,6 +58,17 @@ MESSAGES = {
     "failed": "Something went wrong. Use Upload .ipa for now.",
 }
 
+# What unlocking says. The container's own text isn't shown: it was just handed the passphrase.
+UNLOCK_MESSAGES = {
+    "wrong_passphrase": "Wrong passphrase, or the vault file is damaged.",
+    "too_many_tries": "Too many wrong tries. Wait a minute and try again.",
+    "not_in_memory": "The App Store container's /run/appstore isn't a tmpfs mount, so the vault stays locked. Check its extra parameters.",
+    "busy": "The App Store container is busy with something else. Try again in a moment.",
+    **{k: MESSAGES[k] for k in ("no_vault", "unreachable", "token")},
+}
+UNLOCK_FAILED = ("Couldn't unlock it from here. Update both containers, or open the App Store container's "
+                 "Console and run: appstore unlock")
+
 _job: dict | None = None
 _task: asyncio.Task | None = None
 
@@ -127,10 +138,7 @@ async def unlock(passphrase: str) -> None:
         async with _client() as client:
             await _call(client, "POST", "/unlock", json={"passphrase": passphrase})
     except AppStoreError as e:
-        if e.code != "failed":
-            raise
-        raise AppStoreError("failed", "Couldn't unlock it from here. Update both containers, or open the App Store "
-                                      "container's Console and run: appstore unlock") from None
+        raise AppStoreError(e.code, UNLOCK_MESSAGES.get(e.code, UNLOCK_FAILED)) from None
 
 
 def bundle_for(app: dict) -> str:

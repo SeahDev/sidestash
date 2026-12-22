@@ -116,7 +116,7 @@ class Service:
 
     def _only_memory(self) -> None:
         if not in_memory(self.home):
-            raise VaultError("/run/appstore isn't a tmpfs mount, so the vault stays locked. Check the container's extra parameters.")
+            raise VaultError("/run/appstore isn't a tmpfs mount, so the vault stays locked. Check the container's extra parameters.", "not_in_memory")
 
     def unlock(self, passphrase: str) -> None:
         self._take()
@@ -125,7 +125,7 @@ class Service:
                 return
             self._only_memory()
             if time.monotonic() < self.retry_at:
-                raise VaultError("Too many wrong tries. Wait a minute and try again.")
+                raise VaultError("Too many wrong tries. Wait a minute and try again.", "too_many_tries")
             try:
                 self.vault.unlock(passphrase)
                 self.wrong = 0

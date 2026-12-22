@@ -170,6 +170,8 @@ def require_dashboard(request: Request):
     require_admin(request)
     if request.headers.get("authorization", "").startswith("Bearer ") and not _signed_in(request):
         raise HTTPException(403, "The upload token can't be used for this. Sign in to the dashboard.")
+    if _from_other_site(request):      # require_admin skips this when the upload token came along
+        raise HTTPException(403, "Changes are only accepted from the Sidestash dashboard.")
 
 
 dashboard = Depends(require_dashboard)
@@ -418,10 +420,12 @@ async def appstore_unlock(request: Request):
         raise HTTPException(404)
     try:
         passphrase = (await request.json())["passphrase"]
-        if not (isinstance(passphrase, str) and 0 < len(passphrase.encode()) <= 1024):
+        if not isinstance(passphrase, str) or not passphrase.encode():
             raise ValueError
     except (ValueError, KeyError, TypeError):
         raise HTTPException(400, "Type the passphrase.") from None
+    if len(passphrase) > 1024:         # the container's limit too
+        raise HTTPException(400, "A passphrase this long only works in the App Store container's Console: appstore unlock")
     try:
         await appstore.unlock(passphrase)
     except appstore.AppStoreError as e:

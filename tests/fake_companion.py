@@ -70,7 +70,7 @@ def make_app(state="ready", outcome="ok", delay=3.0, name_delay=1.0, token=TOKEN
     @app.post("/unlock", dependencies=auth)
     async def unlock(request: Request):
         if (await request.json())["passphrase"] != PASSPHRASE:
-            return JSONResponse({"error": {"code": "vault", "message": "Wrong passphrase, or the vault file is damaged."}}, 409)
+            return JSONResponse({"error": {"code": "wrong_passphrase", "message": "Wrong passphrase, or the vault file is damaged."}}, 409)
         app.state.mode = "ready"
         return status()
 

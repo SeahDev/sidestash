@@ -84,7 +84,7 @@ def make_app(service: Service, token: str) -> FastAPI:
         try:
             service.unlock(body.passphrase)
         except VaultError as e:
-            return JSONResponse({"error": {"code": "vault", "message": str(e)}}, 409)
+            return JSONResponse({"error": {"code": e.code, "message": str(e)}}, 409)
         except ToolError:
             raise
         except Exception as e:     # never the text: it could quote the passphrase

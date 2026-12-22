@@ -143,6 +143,7 @@ class AppStoreTests(unittest.TestCase):
         for raw in (b"nope", b"[]", b'{"passphrase": "\\ud800"}'):
             self.assertEqual(self.call("POST", "/api/appstore/unlock", content=raw).status_code, 400, raw)
         self.assertEqual(self.fake.state.log, ["POST /unlock"])
+        self.assertEqual(unlock(passphrase="é" * 1024).status_code, 409)     # characters, not bytes
         self.assertEqual(self.fake.state.mode, "locked")
         self.assertEqual(unlock(passphrase=fake.PASSPHRASE).json(), {"ok": True})
         self.assertEqual(self.call("GET", "/api/appstore/status").json()["state"], "ready")
@@ -161,12 +162,22 @@ class AppStoreTests(unittest.TestCase):
         self.assertIn("can't reach", r.json()["detail"])
         self.assertNotIn(fake.PASSPHRASE, "".join(self.replies + self.log.lines))
 
+    def test_unlock_never_repeats_what_the_companion_says(self):
+        for code in ("vault", "wrong_passphrase", "failed", fake.PASSPHRASE):
+            echo = httpx.MockTransport(lambda r: httpx.Response(409, json={"error": {"code": code, "message": r.content.decode()}}))
+            with patch.object(appstore, "TRANSPORT", echo):
+                self.assertEqual(self.call("POST", "/api/appstore/unlock", json={"passphrase": fake.PASSPHRASE}).status_code, 409)
+        self.assertNotIn(fake.PASSPHRASE, "".join(self.replies + self.log.lines))
+
     def test_unlock_only_from_the_dashboard(self):
         body = {"passphrase": fake.PASSPHRASE}
         script = TestClient(main.app, headers={"Authorization": "Bearer admin-token"})
         self.assertEqual(script.post("/api/appstore/unlock", json=body).status_code, 403)
         other_site = TestClient(main.app, headers={"Authorization": self.AUTH["Authorization"]})
         self.assertEqual(other_site.post("/api/appstore/unlock", json=body).status_code, 403)
+        both = TestClient(main.app, headers={"Authorization": "Bearer admin-token"}, cookies={main.SESSION_COOKIE: main._new_session()})
+        self.assertEqual(both.post("/api/appstore/unlock", json=body, headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403)
+        self.assertEqual(both.post("/api/appstore/unlock", json=body).status_code, 403)
         with patch.object(appstore, "URL", ""):
             self.assertEqual(self.call("POST", "/api/appstore/unlock", json=body).status_code, 404)
         self.assertEqual(self.fake.state.log, [])
