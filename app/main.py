@@ -23,7 +23,7 @@ from .enrich import compose_notes
 from .ingest import backfill_ipa_icons, enrich_versions, ingest, refresh_appstore, refresh_ipa_icon, slug
 from .ipa import IPAError, inspect_ipa
 from .source import CATEGORIES, app_category, build_playcover, build_source, category_id
-from .store import DATA_DIR, ICON_DIR, IPA_DIR, TMP_DIR, clear_tmp, new_id, now_iso, store
+from .store import DATA_DIR, ICON_DIR, IPA_DIR, TMP_DIR, clear_tmp, new_id, now_iso, repo_name, store
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)   # it logs whole URLs, and GitHub's download links are signed
@@ -70,6 +70,7 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 FAIL_LIMIT, FAIL_WINDOW = 10, 15 * 60          # 10 wrong passwords in 15 minutes locks that address out
+FAIL_TOTAL = 100                               # this many from anywhere stops all sign-ins: on your own network, an address can be made up
 _failures: dict[str, list[float]] = {}
 
 
@@ -89,7 +90,7 @@ def _locked_out(ip: str) -> bool:
             _failures[address] = recent
         else:
             _failures.pop(address, None)
-    return len(_failures.get(ip, [])) >= FAIL_LIMIT
+    return len(_failures.get(ip, [])) >= FAIL_LIMIT or sum(map(len, _failures.values())) >= FAIL_TOTAL
 
 
 def _password_ok(ip: str, user: str, password: str) -> bool:
@@ -219,7 +220,7 @@ def _version(vid: str) -> dict:
 
 def _repo(value, label: str) -> str:
     """owner/name from what was typed, which may be the repo's whole address."""
-    repo = re.sub(r"^(https?://)?(www\.)?github\.com/", "", str(value or "").strip()).strip("/").removesuffix(".git")
+    repo = repo_name(value)
     if repo and not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise HTTPException(400, f"{label} should look like owner/name.")
     return repo
@@ -703,10 +704,11 @@ async def patch_version(vid: str, request: Request):
 @app.post("/api/versions/{vid}/refresh", dependencies=[admin])
 async def refresh_version(vid: str):
     v = _version(vid)
-    complete = await enrich_versions(store.data["apps"][v["bundleIdentifier"]], [v])
+    fresh = dict(v)      # all or nothing: a failed lookup mustn't replace notes you edited
+    if not await enrich_versions(store.data["apps"][v["bundleIdentifier"]], [fresh]):
+        raise HTTPException(502, "Couldn't read everything from GitHub or the App Store, so nothing was changed.")
+    v.update({k: fresh[k] for k in ("github_release", "appstore_notes", "localizedDescription")})
     store.save()
-    if not complete:
-        raise HTTPException(502, "Couldn't read everything from GitHub or the App Store. What was saved before is kept.")
     return v
 
 

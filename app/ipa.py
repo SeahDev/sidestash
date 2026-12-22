@@ -44,6 +44,8 @@ def _inspect(path) -> dict:
         if not info_name:
             raise IPAError("No Payload/*.app/Info.plist found in the .ipa.")
         info = plistlib.loads(z.read(info_name))
+        if not all(isinstance(info.get(k, ""), str) for k in ("CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName")):
+            raise ValueError("Info.plist has something else where a name should be")
         app_dir = info_name.rsplit("/", 1)[0]
 
         privacy = {

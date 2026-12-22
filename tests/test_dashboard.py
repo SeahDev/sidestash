@@ -81,7 +81,7 @@ class DashboardTests(unittest.TestCase):
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w") as z:
             z.writestr("Payload/A.app/Info.plist", plistlib.dumps(GOOD)[:120])
-        damaged = [b"not a zip", cut_short, out.getvalue()]
+        damaged = [b"not a zip", cut_short, out.getvalue(), ipa(**{**GOOD, "CFBundleIdentifier": ["a"]})]
         for path in ("/api/upload", "/api/uploads"):
             for content in damaged + ([ipa(CFBundleName="No ID")] if path == "/api/upload" else []):
                 r = c.post(path, files={"file": ("a.ipa", content)})
@@ -164,14 +164,14 @@ class DashboardTests(unittest.TestCase):
 
     def test_saved_notes_survive_a_failed_lookup(self):
         v = self.add_version("v", "2.0", "2026-01-01T00:00:00Z", github_release={"tag": "v1.0", "body": "kept"},
-                             localizedDescription="kept")
+                             localizedDescription="edited")
         c = self.client(**ADMIN)
 
         async def none(*_):
             return None
         with patch.object(enrich, "github_releases", none):
             self.assertEqual(c.post("/api/versions/v/refresh").status_code, 502)
-            self.assertIn("kept", v["localizedDescription"])
+            self.assertEqual((v["localizedDescription"], v["github_release"]["body"]), ("edited", "kept"))
         self.assertEqual(c.post("/api/versions/v/refresh").status_code, 200)
         self.assertIn("older", v["localizedDescription"])
 
@@ -194,6 +194,12 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(c.put("/api/apps/com.example.dash", json={"github_repo": bad}).status_code, 400)
         self.assertEqual(app["github_repo"], "x/y")
 
+    def test_addresses_saved_by_older_versions_are_repaired(self):
+        app = store_mod.store.ensure_app("com.example.dash", "Dash")
+        app["github_repo"], app["build"]["fork_repo"] = "https://github.com/x/y", "https://github.com/me/builds/"
+        self.client()
+        self.assertEqual((app["github_repo"], app["build"]["fork_repo"]), ("x/y", "me/builds"))
+
     def test_images_go_when_nothing_uses_them(self):
         app = store_mod.store.ensure_app("com.example.dash", "Dash")
         c = self.client(**ADMIN)
@@ -201,9 +207,10 @@ class DashboardTests(unittest.TestCase):
         images = lambda: {f"/icons/{p.name}" for p in set(store_mod.ICON_DIR.iterdir()) - before}
         send = lambda path: c.post(path, files={"file": ("a.png", b"png")}).json()
         first = send("/api/apps/com.example.dash/icon")["iconURL"]
-        c.put("/api/source", json={"iconURL": first})                      # shared with the source
+        c.put("/api/source", json={"iconURL": "https://x.example" + first.replace("com", "%63om")})                      # shared with the source
         second = send("/api/apps/com.example.dash/icon")["iconURL"]
         self.assertEqual(images(), {first, second})
+        c.put("/api/source", json={"iconURL": first})
         c.put("/api/source", json={"iconURL": ""})
         self.assertEqual(images(), {second})
         c.put("/api/apps/com.example.dash", json={"subtitle": "x"})
@@ -265,6 +272,16 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(wrong(), "/login?error=wrong")
         self.assertEqual(wrong(), "/login?error=locked")
         self.assertEqual(c.get("/api/state", auth=("admin", "pw")).status_code, 429)
+
+    def test_made_up_addresses_run_into_the_total(self):
+        c = self.client()
+        with patch.object(main, "FAIL_TOTAL", 5):
+            for i in range(5):
+                with patch.object(main, "_client", lambda r: f"10.0.0.{i}"):
+                    c.post("/login", data={"username": "admin", "password": "no"})
+            self.assertEqual(c.post("/login", data={"username": "admin", "password": "pw"}).headers["location"], "/login?error=locked")
+            c.cookies.set(main.SESSION_COOKIE, main._new_session())
+            self.assertEqual(c.get("/api/state").status_code, 200)
 
     def test_a_right_password_clears_the_count_and_other_sites_are_refused(self):
         c = self.client()

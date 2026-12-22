@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import unquote
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 IPA_DIR = DATA_DIR / "ipas"
@@ -59,6 +60,11 @@ def now_iso() -> str:
 def is_own(app: dict) -> bool:
     """An app you made, not a modified App Store app."""
     return app.get("kind") == "own"
+
+
+def repo_name(value) -> str:
+    """owner/name from what was typed, which may be the repo's whole address."""
+    return re.sub(r"^(https?://)?(www\.)?github\.com/", "", str(value or "").strip()).strip("/").removesuffix(".git")
 
 
 async def save_stream(chunks, path: Path) -> None:
@@ -127,7 +133,13 @@ class Store:
     def migrate(self):
         """Bring data saved by older versions up to date. Runs at startup."""
         self.data.setdefault("news", [])
-        changed = self._adopt_build_defaults()
+        changed = False
+        for app in self.data["apps"].values():     # whole GitHub addresses used to be saved as typed
+            for d, key in ((app, "github_repo"), (app.get("build") or {}, "fork_repo")):
+                if d.get(key) and d[key] != repo_name(d[key]):
+                    d[key] = repo_name(d[key])
+                    changed = True
+        changed = self._adopt_build_defaults() or changed
         for u in self.data.get("uploads", []):
             if "private" not in u:     # before the mark existed: apps from the App Store were named like this
                 name = f"{u.get('bundleIdentifier')}_{u.get('version')}.ipa"
@@ -182,7 +194,7 @@ class Store:
     def drop_image(self, url: str | None) -> None:
         """Delete an uploaded or copied image that was replaced or removed, unless something still uses it."""
         name = (url or "").removeprefix("/icons/")
-        if url and url == f"/icons/{name}" and "/" not in name and url not in json.dumps(self.data):
+        if url and url == f"/icons/{name}" and "/" not in name and url not in unquote(json.dumps(self.data)):
             path = ICON_DIR / name
             if path.is_file():
                 path.unlink(missing_ok=True)
