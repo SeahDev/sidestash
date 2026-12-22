@@ -77,6 +77,7 @@ def fingerprint() -> str:
     return FROM_ENV
 
 
-def save(password: str) -> None:
+def save(password: str) -> bool:
+    """Whether it's certain to outlast a power cut."""
     salt = secrets.token_bytes(16)
-    write_private(FILE, json.dumps({"v": VERSION, "salt": salt.hex(), "hash": _hash(password, salt).hex()}))
+    return write_private(FILE, json.dumps({"v": VERSION, "salt": salt.hex(), "hash": _hash(password, salt).hex()}))

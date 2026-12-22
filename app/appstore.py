@@ -69,6 +69,7 @@ UNLOCK_FAILED = ("Couldn't unlock it from here. Update both containers, or open 
                  "Console and run: appstore unlock")
 
 _one = asyncio.Lock()
+one_change = asyncio.Lock()      # held from checking the dashboard password until the vault has answered
 
 
 class AppStoreError(Exception):
@@ -196,9 +197,9 @@ def chosen(inputs: dict) -> dict[str, str | None]:
 
 
 def reset() -> None:
-    """At startup: a lock for this server's event loop."""
-    global _one
-    _one = asyncio.Lock()
+    """At startup: locks for this server's event loop."""
+    global _one, one_change
+    _one, one_change = asyncio.Lock(), asyncio.Lock()
 
 
 async def _ask(client, bundle, version_id, acquire) -> str:

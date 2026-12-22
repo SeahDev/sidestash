@@ -319,7 +319,7 @@ class DashboardTests(unittest.TestCase):
         here, other = self.signed_in(), self.signed_in()     # they may have to sign in again
         self.assertEqual(self.login(self.client(), "pw"), "/admin")
         r = change(here, current="pw", new=new)
-        self.assertEqual((r.status_code, r.json()), (200, {"ok": True, "vault": "none"}))
+        self.assertEqual((r.status_code, r.json()), (200, {"ok": True, "vault": "none", "sure": True}))
         self.assertEqual(here.get("/api/state").json()["password"], "env_left")
         self.assertEqual(other.get("/api/state").status_code, 401)
         c = self.client()
@@ -387,6 +387,19 @@ class DashboardTests(unittest.TestCase):
             r = here.post("/api/password", json={"current": "pw", "new": "a new long password"})
         self.assertEqual((r.status_code, r.json()["ok"]), (200, True))
         self.assertEqual(self.login(late, "a new long password"), "/admin")
+
+    def test_an_unsure_save_says_to_keep_the_old_password(self):
+        here, real = self.signed_in(), os.fsync
+
+        def fsync(fd):
+            if os.path.isdir(fd):
+                raise OSError
+            real(fd)
+        with patch.object(store_mod.os, "fsync", fsync):
+            r = here.post("/api/password", json={"current": "pw", "new": "a new long password"})
+        self.assertEqual((r.status_code, r.json()["sure"]), (200, False))
+        r = here.post("/api/password", json={"current": "a new long password", "new": "a newer long password"})
+        self.assertEqual((r.status_code, r.json()["sure"]), (200, True))
 
     def test_a_very_long_first_password_still_works(self):
         long = "x" * 1100

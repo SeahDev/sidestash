@@ -212,7 +212,9 @@ class ServiceTests(Base):
         with mock.patch.object(vault_mod, "empty", side_effect=OSError), self.assertRaises(OSError): s.unlock(PASS)
         self.assertEqual(s.state(), "locked"); self.assertTrue(list(s.home.iterdir()))
         s.auto_lock(); self.assertEqual(list(s.home.iterdir()), [])
-        s.unlock(PASS); self.assertEqual(s.state(), "ready")
+        s.unlock(PASS); self.assertEqual(s.state(), "ready"); s.lock_at = time.monotonic() - 1
+        with mock.patch.object(Path, "iterdir", side_effect=OSError), self.assertRaises(OSError): s.unlock(PASS)
+        s.auto_lock(); self.assertEqual(list(s.home.iterdir()), [])
 
     def test_a_change_that_already_happened_is_fine_and_a_typo_counts_once(self):
         s = self.ready(); new = "another long passphrase"; s.change_passphrase(PASS, new); before = s.vault.path.read_bytes()

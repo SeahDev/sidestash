@@ -150,8 +150,8 @@ SESSION_DAYS = 30
 _KEY_FILE = DATA_DIR / "session.key"
 
 
-def _new_key() -> None:
-    write_private(_KEY_FILE, secrets.token_hex(32))
+def _new_key() -> bool:
+    return write_private(_KEY_FILE, secrets.token_hex(32))
 
 
 def _session_key() -> bytes:
@@ -471,26 +471,27 @@ async def change_password(request: Request):
     if new == current:
         raise HTTPException(400, "That's the password you have now. Choose a new one.")
 
-    def save() -> str:
-        _new_key()      # first, so no earlier sign-in can work again if the password is ever reset
-        password_.save(new)
+    def save() -> tuple[str, bool]:
+        sure = _new_key()      # first, so no earlier sign-in can work again if the password is ever reset
+        sure = password_.save(new) and sure
         try:
-            return _new_session()
+            return _new_session(), sure
         except (OSError, ValueError):       # it has changed all the same: you just have to sign in
-            return ""
-    try:
-        session = await _confirm(request, current, save)
-    except OSError:
-        raise HTTPException(500, "The new password couldn't be saved, so your current one still works. You may have to "
-                                 "sign in again. Check that /data has space.") from None
+            return "", sure
     vault = "none"
-    if appstore.configured():
+    async with appstore.one_change:     # or a slower unlock could move the vault back afterwards
         try:
-            await appstore.change_passphrase(current, new)
-            vault = "changed"
-        except appstore.AppStoreError as e:
-            vault = "none" if e.code == "no_vault" else "asks"
-    r = JSONResponse({"ok": True, "vault": vault})
+            session, sure = await _confirm(request, current, save)
+        except OSError:
+            raise HTTPException(500, "The new password couldn't be saved, so your current one still works. You may have to "
+                                     "sign in again. Check that /data has space.") from None
+        if appstore.configured():
+            try:
+                await appstore.change_passphrase(current, new)
+                vault = "changed"
+            except appstore.AppStoreError as e:
+                vault = "none" if e.code == "no_vault" else "asks"
+    r = JSONResponse({"ok": True, "vault": vault, "sure": sure})
     return _sign_in(request, r, session) if session else r
 
 
@@ -582,10 +583,11 @@ async def appstore_unlock(request: Request):
                                  "appstore passphrase and choose your Sidestash password as the new one.")
     if len(passphrase) > password_.MAX:
         raise HTTPException(400, "A passphrase this long only works in the App Store container's Console: appstore unlock")
-    if one:
-        await _confirm(request, passphrase)
     try:
-        note = await appstore.unlock(passphrase, old)
+        async with appstore.one_change:
+            if one:
+                await _confirm(request, passphrase)
+            note = await appstore.unlock(passphrase, old)
     except appstore.AppStoreError as e:     # 409, never 401: the dashboard would sign you out
         if e.code == "wrong_passphrase" and one:
             return JSONResponse({"old_needed": True, "detail": "That isn't the vault's old passphrase, or the vault file is damaged." if old else ""}, 409)

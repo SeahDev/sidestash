@@ -1,4 +1,5 @@
 """Apps from the App Store, on the Sidestash side, against the pretend container in fake_companion.py."""
+import asyncio
 import atexit
 import io
 import json
@@ -7,6 +8,7 @@ import os
 import plistlib
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -273,6 +275,26 @@ class AppStoreTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("appstore passphrase", body["detail"])
         self.assertEqual(self.fake.state.log, [])
+
+    def test_a_slow_unlock_cannot_undo_a_password_change(self):
+        first, second = self.NEW, "the vault's own passphrase"
+        self.fake.state.passphrase = second
+        self.choose_password()
+        real, started = appstore.change_passphrase, threading.Event()
+
+        async def slow(old, new):
+            if not started.is_set():
+                started.set()
+                await asyncio.sleep(0.3)
+            await real(old, new)
+        with patch.object(appstore, "change_passphrase", slow):
+            moving = threading.Thread(target=self.unlock, args=(first, second))
+            moving.start()
+            started.wait(5)
+            self.choose_password(first, second)
+            moving.join()
+        self.assertTrue(password.matches(second))
+        self.assertEqual(self.fake.state.passphrase, second)
 
     def test_someone_elses_wrong_sign_ins_dont_stop_an_unlock(self):
         self.choose_password()

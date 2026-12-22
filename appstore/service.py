@@ -1,4 +1,5 @@
 """The container's state: the vault, one slot for work, one fetched app at a time."""
+import contextlib
 import json
 import logging
 import re
@@ -123,7 +124,9 @@ class Service:
         try:
             action(*args)
         except BaseException:       # it may have stopped halfway: auto_lock clears what's left
-            self.unclean = not self.vault.unlocked and any(self.home.iterdir())
+            self.unclean = not self.vault.unlocked      # before looking, which can fail too
+            with contextlib.suppress(OSError):
+                self.unclean = self.unclean and any(self.home.iterdir())
             raise
         self.lock_at = time.monotonic() + self.lock_after
 

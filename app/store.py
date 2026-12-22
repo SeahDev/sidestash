@@ -1,6 +1,5 @@
 """Tiny JSON-file database. One writer (this process), atomic saves."""
 import asyncio
-import contextlib
 import copy
 import json
 import logging
@@ -76,8 +75,9 @@ async def save_stream(chunks, path: Path) -> None:
             await asyncio.to_thread(f.write, chunk)
 
 
-def write_private(path, text: str) -> None:
-    """Replace a file in one step, so an interrupted save leaves the old one whole."""
+def write_private(path, text: str) -> bool:
+    """Replace a file in one step, so an interrupted save leaves the old one whole.
+    Returns whether the disk confirmed it. If not, a power cut could still bring the old one back."""
     tmp = path.with_suffix(f".{secrets.token_hex(4)}.tmp")
     try:
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
@@ -88,12 +88,15 @@ def write_private(path, text: str) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    with contextlib.suppress(OSError):     # it's in place by now; this makes it outlast a power cut
+    try:
         d = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(d)
         finally:
             os.close(d)
+    except OSError:
+        return False
+    return True
 
 
 def clear_tmp() -> None:
