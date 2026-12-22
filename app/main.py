@@ -363,7 +363,7 @@ def _shareable() -> dict:
     """The data without the links of apps from the App Store: those are only for the build that asked."""
     data = store.snapshot()
     data["builds"] = [_public(b) for b in data["builds"]]
-    data["uploads"] = [u for u in data.get("uploads", []) if not u.get("private")]
+    data["uploads"] = [u for u in data.get("uploads", []) if not u.get("private", True)]   # unmarked: from before the mark existed
     return data
 
 

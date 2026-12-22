@@ -915,7 +915,8 @@ function schemaInputs(b, a, kind){
 async function loadWorkflow(appId, quiet=false){
   try{ await api(`/api/apps/${appId}/workflow`, {method:"POST"}); delete wfErrors[appId]; if(!quiet) toast("Inputs loaded from the workflow") }
   catch(e){ wfErrors[appId] = e.message; if(!quiet) toast(e.message,true) }
-  return load();
+  if(!quiet) return load();
+  S = await api("/api/state"); renderKeeping();
 }
 function forkLine(a, withButton=true){
   const u = a.upstream || {}, f = u.fork;

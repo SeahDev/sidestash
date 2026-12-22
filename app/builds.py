@@ -145,9 +145,11 @@ async def _get_apps(build: dict) -> None:
                 raise appstore.AppStoreError(vault["state"], vault["message"])
             if build["status"] != "getting":
                 _set(build, status="getting")
+            job_for, job = build.get("remote") or (None, None)
+            resume = job if job_for == name else None
             try:
                 link, version = await appstore.fetch(bundle, version_id, bool(build.get("acquire")), build["base"],
-                                                     build.get("remote"), lambda remote: _set(build, remote=remote))
+                                                     resume, lambda job: _set(build, remote=[name, job]))
             except appstore.AppStoreError as e:
                 if e.code == "locked":     # it locked itself just then
                     continue
@@ -230,6 +232,8 @@ async def cancel_build(build_id: str) -> dict:
         raise BuildError("The build already worked and is being published. Wait a moment.")
     if build["status"] == "starting":     # stopping now could leave a run nobody is watching
         raise BuildError("The build is just starting on GitHub. Try again in a moment.")
+    if not build.get("pending") and not build["run_id"]:     # it would run on, with nobody watching
+        raise BuildError("GitHub hasn't shown this build's run yet, so it can't be cancelled. Try again in a minute.")
     task = _tasks.pop(build_id, None)
     if task and not task.done():
         task.cancel()
@@ -280,13 +284,18 @@ async def _find_run(c: httpx.AsyncClient, build: dict) -> dict | None:
     r.raise_for_status()
     # read after asking, and the caller saves the match right away, so two builds never take the same run
     claimed = {b["run_id"] for b in store.data["builds"] if b["run_id"]}
+    if any(b["status"] == "starting" and (b["fork"], b["workflow"]) == (build["fork"], build["workflow"])
+           for b in store.data["builds"] if b is not build):
+        return None     # a new run may be that build's, and GitHub is about to say so
     after = build.get("after_run_id")
     # Without a run ID from before the dispatch, match by time, allowing for the
     # server's clock running a couple of minutes ahead of GitHub's.
     since = _sent(build) - dt.timedelta(minutes=2)
     for run in sorted(r.json().get("workflow_runs", []), key=lambda x: x["id"]):
-        if run["id"] in claimed:
+        if run["id"] in claimed or run.get("head_branch") not in (None, build["ref"].removeprefix("refs/heads/")):
             continue
+        if run.get("created_at") and _parse(run["created_at"]) > _sent(build) + NO_RUN:
+            continue     # started long after this build asked for one
         if run["id"] > after if after is not None else _parse(run["created_at"]) >= since:
             return run
     return None

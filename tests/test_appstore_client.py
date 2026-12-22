@@ -344,6 +344,50 @@ class AppStoreTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(ids, {42, 43})
 
+    def test_run_belongs_to_the_build_still_starting(self):
+        """A lost answer must not let one build take the run another is just being told about."""
+        def lost(request):
+            raise httpx.ReadTimeout("", request=request)
+        self.dispatch = lost
+        first = self.start()
+        self.until(first, "queued")
+        starting = {**store_mod.store.find_build(first), "id": "other", "status": "starting"}
+        store_mod.store.data["builds"].append(starting)
+        self.runs = [{"id": 42, "html_url": "u", "status": "queued"}]
+        time.sleep(0.05)
+        self.assertIsNone(store_mod.store.find_build(first)["run_id"])
+        starting.update(status="done", run_id=42)
+        time.sleep(0.05)
+        self.assertIsNone(store_mod.store.find_build(first)["run_id"])
+
+    def test_only_a_run_from_the_same_branch_and_time_matches(self):
+        self.dispatch = lambda r: httpx.Response(204)
+        build = self.start()
+        run = {"id": 42, "html_url": "u", "status": "queued", "head_branch": "main", "created_at": builds.now_iso()}
+        self.runs = [{**run, "id": 40, "head_branch": "other"}, {**run, "id": 41, "created_at": "2099-01-01T00:00:00Z"}]
+        time.sleep(0.05)
+        self.assertIsNone(store_mod.store.find_build(build)["run_id"])
+        self.assertEqual(self.call("POST", f"/api/builds/{build}/cancel").status_code, 400)
+        self.runs.append(run)
+        self.assertEqual(self.until(build, "in_progress")["run_id"], 42)
+
+    def test_unfinished_download_is_only_used_for_its_own_input(self):
+        self.fake.state.mode = "locked"
+        r = self.call("POST", "/api/apps/com.example.tweak/build",
+                      json={"inputs": {"ipa_url": "appstore:900000001", "ipa_url_2": "appstore:900000002"}})
+        build = store_mod.store.find_build(r.json()["id"])
+        old = {"id": "old", "bundle_id": self.BUNDLE, "version_id": "900000002", "started": 0, "stopped": False}
+        self.fake.state.jobs["old"] = old
+        build["remote"] = ["ipa_url_2", "old"]
+        self.fake.state.mode = "ready"
+        self.until(build["id"], "in_progress")
+        self.assertIn("_21.1.1.ipa", self.sent[0]["ipa_url"])
+        self.assertIn("_21.2.1.ipa", self.sent[0]["ipa_url_2"])
+
+    def test_uploads_from_before_the_private_mark_stay_hidden(self):
+        store_mod.store.data["uploads"] = [{"id": "x", "token": "OLDTOKEN", "filename": "a.ipa", "stored": "x", "added_ts": time.time()}]
+        self.assertNotIn("OLDTOKEN", self.client.get("/api/state").text)
+
     def test_run_that_never_appears(self):
         self.dispatch = lambda r: httpx.Response(204)
         with patch.object(builds, "NO_RUN", builds.dt.timedelta(seconds=0.05)):
