@@ -14,7 +14,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/SeahDev/sidestash/issues</Support>
   <Project>https://github.com/SeahDev/sidestash</Project>
-  <Overview>Fetches apps your Apple account has, for Sidestash builds. Keeps the Apple login in an encrypted vault that locks after an hour and after a restart, until you type its passphrase in Sidestash or in this container's Console: appstore unlock. It has no ports and no web page.</Overview>
+  <Overview>Fetches apps your Apple account has, for Sidestash builds. Keeps the Apple login in an encrypted vault that locks after an hour and after a restart, until you type its password in Sidestash or in this container's Console: appstore unlock. It has no ports and no web page.</Overview>
   <Category>Tools: Other:</Category>
   <WebUI/>
   <TemplateURL>https://raw.githubusercontent.com/SeahDev/sidestash/main/unraid/sidestash-appstore.xml</TemplateURL>

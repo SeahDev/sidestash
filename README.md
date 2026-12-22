@@ -61,7 +61,8 @@ change the image name and the URLs in it to your own.
 | Variable | What it's for |
 |---|---|
 | `PUBLIC_URL` | The address of the source as your phone sees it. Download links are built from it, so change it when you move servers. |
-| `ADMIN_USER` / `ADMIN_PASSWORD` | Dashboard sign-in. |
+| `ADMIN_USER` | Username for the dashboard (default `admin`). |
+| `ADMIN_PASSWORD` | Password for your first sign-in. Then choose your own under **Source › Password**, and remove this one: it isn't used any more, and anyone who can see the container's settings can read it. |
 | `ADMIN_TOKEN` | Optional. Long random string for `scripts/upload.sh`. It can only upload apps. |
 | `PORT` | Port the server listens on inside the container (default `8686`). Only matters with host or custom networking. |
 | `GITHUB_TOKEN` | Fine-grained token limited to **Only select repositories** (your build repo, or your forks): **Actions: read and write** and **Contents: read**. To update pinned build tools from the dashboard, raise **Contents** to read and write; to use Sync fork on a fork, also add **Workflows: read and write**. Give it nothing else. Also lifts the API rate limit for changelogs. |
@@ -204,7 +205,8 @@ Then edit the Sidestash container: set **Network Type** to `sidestash`, **App St
 tunnel reaches Sidestash by container name, it has to be on that network too.
 
 **4. Set it up.** Open the App Store container's **Console** and run `appstore setup` to choose a
-passphrase. Then, in Terminal on your Mac, send the UnfairPlay file straight into the vault:
+passphrase. If you've chosen a password in Sidestash (**Source › Password**), use that one, so a single password
+does both. Then, in Terminal on your Mac, send the UnfairPlay file straight into the vault:
 
 ```sh
 ssh root@TOWER docker exec -i sidestash-appstore appstore import-model < "/path/to/the/file.bin"
@@ -218,17 +220,23 @@ download, version lookup or sign-in ending (a finished download that Sidestash d
 dropped after 30 minutes).
 To change the hour, set **Lock after (minutes)** on the container. Unlock it at
 `https://YOUR-SIDESTASH/unlock` (a waiting build links there), or run `appstore unlock` in its
-Console. In a password manager, save the passphrase as its own login for your Sidestash address with
-the username `app-store-vault`. Password managers go by address, not page, so they may offer your
-dashboard login there too: pick the vault's. Only getting an app from the App Store needs it. The
-source, installs, uploads and other builds keep working while it's locked, stopped or removed.
+Console. Only getting an app from the App Store needs it. The source, installs,
+uploads and other builds keep working while it's locked, stopped or removed.
 
 | Command | What it does |
 |---|---|
 | `appstore status` | Says what's set up and what to do next |
 | `appstore unlock` / `appstore lock` | Opens or closes the vault |
 | `appstore login` | Signs in again, when Apple asks for it |
+| `appstore passphrase` | Changes the vault's passphrase |
 | `appstore forget` | Deletes the vault, with the login and UnfairPlay file in it |
+
+**One password for both.** Choose a password under **Source › Password** and it opens the vault too.
+If the vault had a passphrase of its own, the unlock page asks for it once. After that, changing the
+password changes both. If the container was off or busy at the time, the unlock page asks for the
+earlier password once. Signing in doesn't unlock the vault: you type the password again when a build
+needs it. Until you choose a password in Sidestash, the vault keeps its own passphrase, saved in a
+password manager under the username `app-store-vault`.
 
 **How the login is protected.** The password, session, cookies and UnfairPlay file are in one
 encrypted file, `vault.enc`. Unlocked, they exist only in memory; `--memory-swap` in Extra Parameters
@@ -236,9 +244,10 @@ keeps that memory from being swapped to disk (Docker's log warns if your system 
 which case turn swap off on the server). Sidestash can ask for a status, a
 version list or an app, and never for the login. When you unlock on that page, the passphrase
 passes through Sidestash, which doesn't save or log it. Use one you don't use anywhere else, and
-only over HTTPS or your home network; or unlock in the Console, and Sidestash never sees it. Your Apple ID is removed from each decrypted app,
+only over HTTPS or your home network. Your Apple ID is removed from each decrypted app,
 which is then checked and deleted if anything is left. What this can't stop: someone with root on
-the server while the vault is unlocked. The passphrase can't be recovered; if you lose it, run
+the server while the vault is unlocked. Copies of `vault.enc` in old backups still open with the
+passphrase they had then. The passphrase can't be recovered; if you lose it, run
 `appstore forget` and set it up again.
 
 ipatool depends on Apple's private systems, so it stops working now and then until it's updated.
@@ -269,9 +278,14 @@ scheme with a short content hash added, e.g. `Sparkle_1.6.1_Instagram_454.1.0_09
   reach `/admin` over your LAN or Tailscale. The password is the only lock on it.
 - **Signing in** sets a cookie for 30 days that pages can't read and other sites
   can't send. It's signed with a key kept in `/data/session.key` together with
-  `ADMIN_PASSWORD`: change the password (or delete that file) to sign out every
+  the password: change the password (or delete that file) to sign out every
   device. Over plain `http://` on your LAN the cookie isn't encrypted; Tailscale
   is, or put HTTPS in front.
+- **The password isn't kept.** Once you choose one under **Source › Password**,
+  only a slow, salted hash of it is, in `/data/admin.json`. It's at least 12
+  characters, and it can't be recovered. If you forget it, delete that file, set
+  `ADMIN_PASSWORD` and restart. That resets the dashboard, not the App Store
+  vault: without its password, run `appstore forget` and set it up again.
 - **Wrong passwords are throttled:** 10 in 15 minutes locks that address out
   for 15 minutes, and 100 from anywhere stops all sign-ins for as long. Devices
   already signed in keep working.

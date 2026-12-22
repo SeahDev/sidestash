@@ -3,7 +3,7 @@
     uv run --no-project --python 3.12 --with-requirements requirements.txt \
       python tests/fake_companion.py --state ready --outcome ok
 
-The passphrase that unlocks it is "correct horse battery".
+The passphrase that unlocks it is "correct horse battery", until it's changed.
 State: ready, locked, no_vault, needs_model, needs_login.
 Outcome of a fetch: ok, not_owned, wrong_bundle, account_data.
 """
@@ -29,6 +29,10 @@ ERRORS = {
 }
 
 
+def wrong_passphrase():
+    return JSONResponse({"error": {"code": "wrong_passphrase", "message": "Wrong passphrase, or the vault file is damaged."}}, 409)
+
+
 def fake_ipa(bundle: str, version: str, extra: dict | None = None) -> bytes:
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as z:
@@ -44,6 +48,7 @@ def make_app(state="ready", outcome="ok", delay=3.0, name_delay=1.0, token=TOKEN
     app = FastAPI()
     app.state.mode, app.state.outcome = state, outcome
     app.state.jobs, app.state.seen, app.state.log = {}, {}, []
+    app.state.passphrase = PASSPHRASE
 
     def signed(request: Request):
         if request.headers.get("authorization") != f"Bearer {token}":
@@ -69,9 +74,17 @@ def make_app(state="ready", outcome="ok", delay=3.0, name_delay=1.0, token=TOKEN
 
     @app.post("/unlock", dependencies=auth)
     async def unlock(request: Request):
-        if (await request.json())["passphrase"] != PASSPHRASE:
-            return JSONResponse({"error": {"code": "wrong_passphrase", "message": "Wrong passphrase, or the vault file is damaged."}}, 409)
+        if (await request.json())["passphrase"] != app.state.passphrase:
+            return wrong_passphrase()
         app.state.mode = "ready"
+        return status()
+
+    @app.post("/passphrase", dependencies=auth)
+    async def change_passphrase(request: Request):
+        body = await request.json()
+        if body["old"] != app.state.passphrase:
+            return wrong_passphrase()
+        app.state.passphrase = body["new"]
         return status()
 
     @app.get("/versions", dependencies=auth)

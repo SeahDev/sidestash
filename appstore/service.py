@@ -131,19 +131,31 @@ class Service:
                 return              # and no extra time: the passphrase wasn't checked
             self._only_memory()
             self._finish_cleaning()
-            if time.monotonic() < self.retry_at:
-                raise VaultError("Too many wrong tries. Wait a minute and try again.", "too_many_tries")
-            try:
-                self.vault.unlock(passphrase)
-                self.wrong = 0
-                self.lock_at = time.monotonic() + self.lock_after
-            except VaultError:
-                self.wrong += 1
-                if self.wrong >= TRIES:
-                    self.wrong, self.retry_at = 0, time.monotonic() + PAUSE
-                raise
+            self._try(self.vault.unlock, passphrase)
+            self.lock_at = time.monotonic() + self.lock_after
         finally:
             self.slot.release()
+
+    def change_passphrase(self, old: str, new: str) -> None:
+        """Locked stays locked, and unlocked stays unlocked for as long as it had left."""
+        self._preempt()
+        try:
+            self._try(self.vault.change, old, new)
+        finally:
+            self.slot.release()
+
+    def _try(self, action, *passphrases: str) -> None:
+        """Do something that needs the passphrase, slowing down wrong ones."""
+        if time.monotonic() < self.retry_at:
+            raise VaultError("Too many wrong tries. Wait a minute and try again.", "too_many_tries")
+        try:
+            action(*passphrases)
+            self.wrong = 0
+        except VaultError:
+            self.wrong += 1
+            if self.wrong >= TRIES:
+                self.wrong, self.retry_at = 0, time.monotonic() + PAUSE
+            raise
 
     def lock(self) -> None:
         self.cancel.set()      # stops a running job, which lets go of the slot

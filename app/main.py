@@ -1,13 +1,14 @@
 import asyncio
-import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import threading
 import time
 import zipfile
 from contextlib import asynccontextmanager
@@ -15,10 +16,11 @@ from pathlib import Path
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.background import BackgroundTask
 
 from . import appstore, builds, news, shots, tools, upstream, uploads, workflow
+from . import password as password_
 from .enrich import compose_notes
 from .ingest import backfill_ipa_icons, enrich_versions, ingest, refresh_appstore, refresh_ipa_icon, slug
 from .ipa import IPAError, inspect_ipa
@@ -41,14 +43,13 @@ class HideUploadLinks(logging.Filter):
 logging.getLogger("uvicorn.access").addFilter(HideUploadLinks())
 STATIC = Path(__file__).parent / "static"
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 
 
 @asynccontextmanager
 async def lifespan(_app):
-    if not ADMIN_PASSWORD:
+    if not password_.is_set():
         logging.warning("ADMIN_PASSWORD is not set: the dashboard will refuse every login.")
     clear_tmp()
     store.migrate()
@@ -72,6 +73,7 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 FAIL_LIMIT, FAIL_WINDOW = 10, 15 * 60          # 10 wrong passwords in 15 minutes locks that address out
 FAIL_TOTAL = 100                               # this many from anywhere stops all sign-ins: on your own network, an address can be made up
 _failures: dict[str, list[float]] = {}
+_checking = threading.Lock()
 
 
 def _same(a: str, b: str) -> bool:
@@ -93,20 +95,25 @@ def _locked_out(ip: str) -> bool:
     return len(_failures.get(ip, [])) >= FAIL_LIMIT or sum(map(len, _failures.values())) >= FAIL_TOTAL
 
 
-def _password_ok(ip: str, user: str, password: str) -> bool:
-    """Check a sign-in. A wrong one counts towards locking that address out."""
-    if ADMIN_PASSWORD and _same(user, ADMIN_USER) and _same(password, ADMIN_PASSWORD):
-        _failures.pop(ip, None)
-        return True
-    _failures.setdefault(ip, []).append(time.monotonic())
+def _check_password(request: Request, password: str, user: str | None = None) -> str:
+    """"ok", "wrong" or "locked". A wrong one counts towards locking that address out.
+    One at a time, or a burst of guesses would all get in before the first was counted."""
+    ip = _client(request)
+    with _checking:
+        if _locked_out(ip):
+            return "locked"
+        if password_.matches(password) and (user is None or _same(user, ADMIN_USER)):
+            _failures.pop(ip, None)
+            return "ok"
+        _failures.setdefault(ip, []).append(time.monotonic())
     logging.warning("Wrong dashboard password from %s", ip)
-    return False
+    return "wrong"
 
 
 def _from_other_site(request: Request) -> bool:
     """True for requests another web page made your browser send (cross-site request forgery).
 
-    The browser re-sends the dashboard password on every request to this address,
+    The browser sends the sign-in cookie with requests to this address,
     whichever page started it, so changes are only accepted from the dashboard itself:
     it sends an X-Sidestash header, which a page on another site can't add without
     a CORS preflight this server never approves.
@@ -125,7 +132,7 @@ def _refuse_other_sites(request: Request) -> None:
 
 # Signing in sets a cookie holding an expiry time and a signature over it. The
 # signing key mixes a random secret kept in /data with the dashboard password,
-# so changing ADMIN_PASSWORD (or deleting session.key) signs every device out.
+# so changing the password (or deleting session.key) signs every device out.
 SESSION_COOKIE = "sidestash_session"
 SESSION_DAYS = 30
 _KEY_FILE = DATA_DIR / "session.key"
@@ -136,7 +143,7 @@ def _session_key() -> bytes:
         _KEY_FILE.write_text(secrets.token_hex(32))
         _KEY_FILE.chmod(0o600)
     secret = _KEY_FILE.read_text().strip()
-    return hashlib.sha256(f"{secret}\0{ADMIN_USER}\0{ADMIN_PASSWORD}".encode()).digest()
+    return hashlib.sha256(f"{secret}\0{ADMIN_USER}\0{password_.fingerprint()}".encode()).digest()
 
 
 def _new_session() -> str:
@@ -149,8 +156,8 @@ def _signed_in(request: Request) -> bool:
     try:
         version, expires, sig = token.split(".")
         good = hmac.new(_session_key(), f"{version}.{expires}".encode(), "sha256").hexdigest()
-        return bool(ADMIN_PASSWORD) and version == "v1" and int(expires) > time.time() and _same(sig, good)
-    except ValueError:
+        return version == "v1" and int(expires) > time.time() and _same(sig, good)
+    except ValueError:      # not a cookie of ours, or no password to go by
         return False
 
 
@@ -160,23 +167,10 @@ def _has_upload_token(request: Request) -> bool:
 
 
 def require_admin(request: Request):
-    auth = request.headers.get("authorization", "")
     if _signed_in(request):
         return _refuse_other_sites(request)
     if _has_upload_token(request):
         raise HTTPException(403, "The upload token can only upload apps. Sign in to the dashboard for this.")
-    ip = _client(request)
-    if _locked_out(ip):
-        raise HTTPException(429, "Too many wrong passwords. Try again in 15 minutes.")
-    # Username and password in the request still work for tools (curl -u), but
-    # the browser is never asked for them: it uses the sign-in page.
-    if auth.startswith("Basic ") and ADMIN_PASSWORD:
-        try:
-            user, _, pw = base64.b64decode(auth[6:]).decode().partition(":")
-        except Exception:
-            user = pw = ""
-        if _password_ok(ip, user, pw):
-            return _refuse_other_sites(request)
     raise HTTPException(401, "Sign in required")
 
 
@@ -239,11 +233,14 @@ async def _save_image(file: UploadFile, name: str, label: str, limit: int | None
     return f"/icons/{name}"
 
 
-def page(name: str, headers: dict) -> HTMLResponse:
-    """One of our pages, with what it shares put in where it says /* @include x.css */ (or .js)."""
-    html = re.sub(r"/\* @include ([\w-]+\.(?:css|js)) \*/", lambda m: (STATIC / m[1]).read_text("utf-8"),
+def page(name: str, headers: dict, **values: str) -> HTMLResponse:
+    """One of our pages, with what it shares put in where it says /* @include x.css */ (or .js).
+    values go in where it says {{name}}."""
+    text = re.sub(r"/\* @include ([\w-]+\.(?:css|js)) \*/", lambda m: (STATIC / m[1]).read_text("utf-8"),
                   (STATIC / name).read_text("utf-8"))
-    return HTMLResponse(html, headers=headers)
+    for key, value in values.items():
+        text = text.replace("{{" + key + "}}", html.escape(value))
+    return HTMLResponse(text, headers=headers)
 
 
 def base_url(request: Request) -> str:
@@ -394,7 +391,18 @@ def unlock_page(request: Request):
         return RedirectResponse("/login", 303)
     if not appstore.configured():
         return RedirectResponse("/admin", 303)
-    return page("unlock.html", {"Cache-Control": "no-store"})
+    # Until a password is chosen here, the vault has a passphrase of its own, and its own
+    # username gives that a separate entry in a password manager.
+    one = password_.is_saved()
+    return page("unlock.html", {"Cache-Control": "no-store"}, user=ADMIN_USER if one else "app-store-vault",
+                label="Password" if one else "Passphrase", hint="Use your Sidestash password." if one else "Unlock it to get apps from the App Store.")
+
+
+@app.get("/password")
+def password_page(request: Request):
+    if not _signed_in(request):
+        return RedirectResponse("/login", 303)
+    return page("password.html", {"Cache-Control": "no-store"}, user=ADMIN_USER, min=str(password_.MIN))
 
 
 @app.post("/login")
@@ -403,15 +411,64 @@ def login(request: Request, username: str = Form(""), password: str = Form("")):
     # Only this site's own sign-in page may sign you in (stops another site signing you in).
     if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
         raise HTTPException(403)
-    ip = _client(request)
-    if _locked_out(ip):
-        return RedirectResponse("/login?error=locked", 303)
-    if not _password_ok(ip, username, password):
-        return RedirectResponse("/login?error=wrong", 303)
-    r = RedirectResponse("/admin", 303)
+    result = _check_password(request, password, username)
+    if result != "ok":
+        return RedirectResponse(f"/login?error={result}", 303)
+    return _sign_in(request, RedirectResponse("/admin", 303))
+
+
+def _sign_in(request: Request, r: Response) -> Response:
     r.set_cookie(SESSION_COOKIE, _new_session(), max_age=SESSION_DAYS * 86400, path="/",
                  httponly=True, samesite="strict", secure=request.url.scheme == "https")
     return r
+
+
+async def _typed(request: Request, *names: str) -> list[str]:
+    """Passwords from a request's JSON. Errors never quote them."""
+    try:
+        body = await request.json()
+        values = [body[n] for n in names]
+        if not all(isinstance(v, str) and v.encode() for v in values):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(400, "Fill in every field.") from None
+    if any(len(v) > password_.MAX for v in values):
+        raise HTTPException(400, f"Use at most {password_.MAX} characters.")
+    return values
+
+
+async def _confirm(request: Request, password: str) -> None:
+    """Ask for the dashboard password again. Never 401: the dashboard would sign you out."""
+    result = await asyncio.to_thread(_check_password, request, password)
+    if result != "ok":
+        raise HTTPException(409, "Too many wrong passwords. Try again in 15 minutes." if result == "locked"
+                            else "That isn't your current Sidestash password.")
+
+
+@app.post("/api/password", dependencies=[admin])
+async def change_password(request: Request):
+    """Choose the dashboard password, and move the App Store vault to it.
+
+    Saved here first. If the vault can't follow now, or has a passphrase of its own, the unlock
+    page asks for its old one once, so there's no order of failures that leaves it shut for good."""
+    current, new = await _typed(request, "current", "new")
+    if len(new) < password_.MIN:
+        raise HTTPException(400, f"Use at least {password_.MIN} characters.")
+    if new == current:
+        raise HTTPException(400, "That's the password you have now. Choose a new one.")
+    await _confirm(request, current)
+    try:
+        await asyncio.to_thread(password_.save, new)
+    except OSError:
+        raise HTTPException(500, "The new password couldn't be saved, so nothing changed. Check that /data has space.") from None
+    vault = "none"
+    if appstore.configured():
+        try:
+            await appstore.change_passphrase(current, new)
+            vault = "changed"
+        except appstore.AppStoreError as e:
+            vault = "none" if e.code == "no_vault" else "asks"
+    return _sign_in(request, JSONResponse({"ok": True, "vault": vault}))
 
 
 @app.post("/logout")
@@ -442,6 +499,7 @@ def state(request: Request):
     data["public_url"] = base
     data["github_ready"] = bool(builds.GITHUB_TOKEN)
     data["public_reachable"] = uploads.reachable_from_internet(base)
+    data["password"] = "env" if not password_.is_saved() else "env_left" if password_.FROM_ENV else "saved"
     data["categories"] = CATEGORIES
     data["appstore_ready"] = appstore.configured()   # no call to the companion here
     for a in data["apps"].values():
@@ -490,20 +548,29 @@ async def appstore_status():
 
 @app.post("/api/appstore/unlock", dependencies=[companion])
 async def appstore_unlock(request: Request):
+    """passphrase: the dashboard password, or the vault's own until one is chosen here.
+    old: the vault's, if it still has another one. It then moves to the dashboard password."""
+    one = password_.is_saved()
+    [passphrase], old, note = await _typed(request, "passphrase"), "", ""
+    if one:
+        if (await request.json()).get("old"):
+            [old] = await _typed(request, "old")
+        await _confirm(request, passphrase)
     try:
-        passphrase = (await request.json())["passphrase"]
-        if not isinstance(passphrase, str) or not passphrase.encode():
-            raise ValueError
-    except (ValueError, KeyError, TypeError):
-        raise HTTPException(400, "Type the passphrase.") from None
-    if len(passphrase) > 1024:         # the container's limit too
-        raise HTTPException(400, "A passphrase this long only works in the App Store container's Console: appstore unlock")
-    try:
+        if old:
+            try:
+                await appstore.change_passphrase(old, passphrase)
+            except appstore.AppStoreError as e:
+                if e.code != "outdated":
+                    raise
+                note, passphrase = str(e), old
         await appstore.unlock(passphrase)
-    except appstore.AppStoreError as e:
-        raise HTTPException(409, str(e))   # never 401: the dashboard would sign you out
+    except appstore.AppStoreError as e:     # 409, never 401: the dashboard would sign you out
+        if e.code == "wrong_passphrase" and one:
+            return JSONResponse({"old_needed": True, "detail": "That isn't the vault's old passphrase, or the vault file is damaged." if old else ""}, 409)
+        raise HTTPException(409, str(e))
     builds.vault_unlocked()
-    return {"ok": True}
+    return {"ok": True, "note": note}
 
 
 @app.get("/api/appstore/versions", dependencies=[companion])

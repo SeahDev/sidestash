@@ -72,8 +72,8 @@ _one = asyncio.Lock()
 
 
 class AppStoreError(Exception):
-    def __init__(self, code: str, message: str = ""):
-        self.code = code
+    def __init__(self, code: str, message: str = "", status: int = 0):
+        self.code, self.status = code, status
         super().__init__(message or MESSAGES.get(code) or MESSAGES["failed"])
 
 
@@ -97,7 +97,7 @@ def _refusal(status: int, r: httpx.Response | None) -> AppStoreError:
         e = r.json()["error"]
         code, message = str(e["code"])[:40], str(e["message"])[:300]
     except Exception:
-        return AppStoreError("failed")
+        return AppStoreError("failed", status=status)
     return AppStoreError(code, message.replace(TOKEN, "…"))
 
 
@@ -133,6 +133,16 @@ async def unlock(passphrase: str) -> None:
             await _call(client, "POST", "/unlock", json={"passphrase": passphrase})
     except AppStoreError as e:
         raise AppStoreError(e.code, UNLOCK_MESSAGES.get(e.code, UNLOCK_FAILED)) from None
+
+
+async def change_passphrase(old: str, new: str) -> None:
+    try:
+        async with _client() as client:
+            await _call(client, "POST", "/passphrase", json={"old": old, "new": new})
+    except AppStoreError as e:
+        if e.status == 404:      # an App Store container from before it could do this
+            raise AppStoreError("outdated", "Unlocked. Update the App Store container, or it will keep asking for its old passphrase.") from None
+        raise AppStoreError(e.code, UNLOCK_MESSAGES.get(e.code, "The App Store container couldn't change its passphrase.")) from None
 
 
 def bundle_for(app: dict) -> str:

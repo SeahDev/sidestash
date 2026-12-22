@@ -23,34 +23,28 @@ a{color:var(--accent)}
 <main>
   <img class="logo" src="/apple-touch-icon.png" alt="">
   <h1>App Store vault</h1>
-  <p class="sub" id="sub" role="status">Checking…</p>
+  <p class="sub" id="sub" role="status" data-hint="{{hint}}">Checking…</p>
   <form id="form" method="post" hidden>
     <p class="err" id="err" role="alert" hidden></p>
-    <!-- The fixed username gives the vault its own entry in a password manager, apart from the dashboard's. -->
-    <label>Username<input name="username" value="app-store-vault" autocomplete="username" readonly></label>
-    <label>Passphrase<input name="password" type="password" autocomplete="current-password" required></label>
+    <label>Username<input name="username" value="{{user}}" autocomplete="username" readonly></label>
+    <label>{{label}}<input name="password" type="password" autocomplete="current-password" required></label>
+    <label id="old" hidden>The vault's old passphrase<input name="old" type="password" autocomplete="off"></label>
     <button type="submit">Unlock</button>
   </form>
   <p><a href="/admin">Back to Sidestash</a></p>
 </main>
 <script>
-  const $ = id => document.getElementById(id), form = $("form"), field = form.elements.password, button = form.querySelector("button");
-  const show = (text, locked) => { $("sub").textContent = text; form.hidden = !locked; if (locked) field.focus() };
-  const fail = text => { $("err").textContent = text; $("err").hidden = !text };
-  async function call(path, opts = {}) {
-    const r = await fetch(path, {...opts, headers: {"X-Sidestash": "1", "Content-Type": "application/json"}});
-    if (r.status === 401) { location.href = "/login"; throw new Error("Signed out") }
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.detail || "Something went wrong. Try again.");
-    return body;
-  }
+  /* @include form.js */
+  const field = form.elements.password, old = form.elements.old;
+  const show = (text, locked) => { $("sub").textContent = text; form.hidden = !locked; if (locked) ($("old").hidden ? field : old).focus() };
+  const OLD = "The vault still opens with an older passphrase. Enter it once, and your Sidestash password will open it from now on.";
   let latest;
   async function check() {
     const mine = latest = {};
     try {
       const s = await call("/api/appstore/status");
       if (mine !== latest) return;
-      if (s.state === "locked") show("Unlock it to get apps from the App Store.", true);
+      if (s.state === "locked") show($("old").hidden ? $("sub").dataset.hint : OLD, true);
       else show(s.state === "ready" ? "It's unlocked." : s.message, false);
     } catch (e) { if (mine === latest) show(e.message, false) }
   }
@@ -59,12 +53,19 @@ a{color:var(--accent)}
     if (button.disabled) return;
     latest = null;      // whatever an earlier check says is out of date now
     button.disabled = true; button.textContent = "Unlocking…"; fail("");
-    let error = "";
-    try { await call("/api/appstore/unlock", {method: "POST", body: JSON.stringify({passphrase: field.value})}) }
-    catch (err) { error = err.message }
-    field.value = "";
+    let done, error;
+    try { done = await call("/api/appstore/unlock", {method: "POST", body: JSON.stringify({passphrase: field.value, old: old.value})}) }
+    catch (err) { error = err }
+    old.value = "";
     button.disabled = false; button.textContent = "Unlock";
-    if (error) { fail(error); return field.focus() }
+    if (error?.body?.old_needed) {      // the password was right, so it stays filled in
+      $("old").hidden = false; old.required = true;
+      $("sub").textContent = OLD; fail(error.body.detail);
+      return old.focus();
+    }
+    field.value = "";
+    if (error) { fail(error.message); return field.focus() }
+    if (done.note) return show(done.note, false);
     show("Unlocked.", false);
     location.replace("/admin");     // it opens where you left it, and a waiting update carries on
   });

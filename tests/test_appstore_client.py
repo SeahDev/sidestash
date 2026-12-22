@@ -1,6 +1,5 @@
 """Apps from the App Store, on the Sidestash side, against the pretend container in fake_companion.py."""
 import atexit
-import base64
 import io
 import json
 import logging
@@ -20,12 +19,12 @@ from tests import fake_companion as fake
 
 
 def setUpModule():
-    global appstore, builds, main, uploads, store_mod
+    global appstore, builds, main, password, uploads, store_mod
     data = tempfile.mkdtemp()
     # removed at exit, not after this module: later test modules share the imported app
     atexit.register(shutil.rmtree, data, True)
     with patch.dict(os.environ, {"DATA_DIR": data, "UPDATE_CHECK_HOURS": "0"}):
-        from app import appstore, builds, main, uploads
+        from app import appstore, builds, main, password, uploads
         from app import store as store_mod
     for d in (store_mod.IPA_DIR, store_mod.ICON_DIR, store_mod.TMP_DIR, uploads.UPLOAD_DIR):
         d.mkdir(parents=True, exist_ok=True)
@@ -41,7 +40,7 @@ class Records(logging.Handler):
 
 
 class AppStoreTests(unittest.TestCase):
-    AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:pw").decode(), "X-Sidestash": "1"}
+    AUTH = {"X-Sidestash": "1"}
     BUNDLE = "com.example.store"
 
     def setUp(self):
@@ -50,7 +49,7 @@ class AppStoreTests(unittest.TestCase):
             (appstore, "URL", "http://companion"), (appstore, "TOKEN", fake.TOKEN), (appstore, "PAUSE", 0.01),
             (appstore, "TRANSPORT", httpx.ASGITransport(self.fake)), (main, "ADMIN_TOKEN", "admin-token"),
             (builds, "GITHUB_TOKEN", "github-token"), (builds, "UNLOCK_POLL", 0.01), (builds, "POLL_SECONDS", 0.01),
-            (main, "ADMIN_USER", "admin"), (main, "ADMIN_PASSWORD", "pw"), (main, "PUBLIC_URL", "https://source.example.com"),
+            (main, "ADMIN_USER", "admin"), (password, "FROM_ENV", "pw"), (password, "COST", {"n": 16, "r": 8, "p": 1}), (main, "PUBLIC_URL", "https://source.example.com"),
         ):
             p = patch.object(target, name, value)
             p.start()
@@ -74,7 +73,9 @@ class AppStoreTests(unittest.TestCase):
         root.addHandler(self.log)
         root.setLevel(logging.DEBUG)
         self.addCleanup(lambda: (root.removeHandler(self.log), root.setLevel(level)))
-        self.client = TestClient(main.app, headers=self.AUTH)
+        self.addCleanup(password.FILE.unlink, missing_ok=True)
+        self.addCleanup(main._failures.clear)
+        self.client = TestClient(main.app, headers=self.AUTH, cookies={main.SESSION_COOKIE: main._new_session()})
         self.client.__enter__()          # runs startup
         self.addCleanup(self.client.__exit__, None, None, None)
         self.replies = []
@@ -148,7 +149,7 @@ class AppStoreTests(unittest.TestCase):
 
     def test_unreachable_companion_leaves_the_rest_working(self):
         with patch.object(appstore, "URL", "http://127.0.0.1:9"), patch.object(appstore, "TRANSPORT", None):
-            with TestClient(main.app, headers=self.AUTH) as started:
+            with TestClient(main.app) as started:
                 self.assertEqual(started.get("/source.json").status_code, 200)
             self.assertEqual(self.call("GET", "/api/appstore/status").json()["state"], "unreachable")
             r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": "appstore:latest"}})
@@ -177,7 +178,7 @@ class AppStoreTests(unittest.TestCase):
         self.assertEqual(self.fake.state.log, ["POST /unlock"])
         self.assertEqual(unlock(passphrase="é" * 1024).status_code, 409)     # characters, not bytes
         self.assertEqual(self.fake.state.mode, "locked")
-        self.assertEqual(unlock(passphrase=fake.PASSPHRASE).json(), {"ok": True})
+        self.assertEqual(unlock(passphrase=fake.PASSPHRASE).json(), {"ok": True, "note": ""})
         self.assertEqual(self.call("GET", "/api/appstore/status").json()["state"], "ready")
         for secret in (fake.PASSPHRASE, "not this one!!"):
             self.assertNotIn(secret, "".join(self.replies + self.log.lines))
@@ -201,11 +202,72 @@ class AppStoreTests(unittest.TestCase):
                 self.assertEqual(self.call("POST", "/api/appstore/unlock", json={"passphrase": fake.PASSPHRASE}).status_code, 409)
         self.assertNotIn(fake.PASSPHRASE, "".join(self.replies + self.log.lines))
 
+    NEW = "a new long password"
+
+    def choose_password(self, current="pw", new=NEW):
+        r = self.call("POST", "/api/password", json={"current": current, "new": new})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["vault"]
+
+    def unlock(self, passphrase, old=""):
+        r = self.call("POST", "/api/appstore/unlock", json={"passphrase": passphrase, "old": old})
+        return r.status_code, r.json()
+
+    def test_one_password_opens_the_vault_after_its_old_passphrase_once(self):
+        self.fake.state.mode = "locked"
+        self.assertEqual(self.choose_password(), "asks")
+        status, body = self.unlock(self.NEW)
+        self.assertEqual((status, body["old_needed"], body["detail"]), (409, True, ""))
+        status, body = self.unlock(self.NEW, "not the old one")
+        self.assertEqual((status, body["old_needed"]), (409, True))
+        self.assertIn("old passphrase", body["detail"])
+        self.assertEqual(self.fake.state.mode, "locked")
+        self.assertEqual(self.unlock(self.NEW, fake.PASSPHRASE), (200, {"ok": True, "note": ""}))
+        self.assertEqual((self.fake.state.mode, self.fake.state.passphrase), ("ready", self.NEW))
+        self.fake.state.mode = "locked"
+        self.assertEqual(self.unlock(self.NEW)[0], 200)
+        newer = "an even newer password"
+        self.assertEqual(self.choose_password(self.NEW, newer), "changed")      # from now on both change together
+        self.assertEqual(self.fake.state.passphrase, newer)
+        for secret in (self.NEW, newer, fake.PASSPHRASE):
+            self.assertNotIn(secret, "".join(self.replies + self.log.lines))
+
+    def test_a_password_changed_while_the_container_was_off_catches_up(self):
+        self.fake.state.passphrase = "pw"
+        with patch.object(appstore, "URL", "http://127.0.0.1:9"), patch.object(appstore, "TRANSPORT", None):
+            self.assertEqual(self.choose_password(), "asks")
+        self.assertTrue(self.unlock(self.NEW)[1]["old_needed"])
+        self.assertEqual(self.unlock(self.NEW, "pw")[0], 200)
+        self.assertEqual(self.fake.state.passphrase, self.NEW)
+
+    def test_a_wrong_dashboard_password_never_reaches_the_vault(self):
+        self.choose_password()
+        self.fake.state.log.clear()
+        for _ in range(main.FAIL_LIMIT):
+            status, body = self.unlock("not it", fake.PASSPHRASE)
+            self.assertEqual((status, body["detail"]), (409, "That isn't your current Sidestash password."))
+        self.assertIn("Too many", self.unlock(self.NEW)[1]["detail"])
+        self.assertEqual(self.fake.state.log, [])
+
+    def test_one_password_with_an_older_container(self):
+        self.choose_password()
+        asked = []
+
+        def old(request):
+            asked.append(request.url.path)
+            if request.url.path != "/unlock":
+                return httpx.Response(404, json={"detail": "Not Found"})
+            return httpx.Response(200, json={"state": "ready"})
+        with patch.object(appstore, "TRANSPORT", httpx.MockTransport(old)):
+            status, body = self.unlock(self.NEW, fake.PASSPHRASE)
+        self.assertEqual((status, asked), (200, ["/passphrase", "/unlock"]))
+        self.assertIn("Update the App Store container", body["note"])
+
     def test_unlock_only_from_the_dashboard(self):
         body = {"passphrase": fake.PASSPHRASE}
         script = TestClient(main.app, headers={"Authorization": "Bearer admin-token"})
         self.assertEqual(script.post("/api/appstore/unlock", json=body).status_code, 403)
-        other_site = TestClient(main.app, headers={"Authorization": self.AUTH["Authorization"]})
+        other_site = TestClient(main.app, cookies={main.SESSION_COOKIE: main._new_session()})
         self.assertEqual(other_site.post("/api/appstore/unlock", json=body).status_code, 403)
         both = TestClient(main.app, headers={"Authorization": "Bearer admin-token"}, cookies={main.SESSION_COOKIE: main._new_session()})
         self.assertEqual(both.post("/api/appstore/unlock", json=body, headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403)
@@ -217,10 +279,14 @@ class AppStoreTests(unittest.TestCase):
     def test_unlock_page(self):
         page = lambda c: c.get("/unlock", follow_redirects=False)
         self.assertEqual(page(TestClient(main.app)).headers["location"], "/login")
-        self.client.cookies.set(main.SESSION_COOKIE, main._new_session())
         r = page(self.client)
         self.assertEqual((r.status_code, r.headers["cache-control"]), (200, "no-store"))
         self.assertIn('autocomplete="current-password"', r.text)
+        self.assertIn('value="app-store-vault"', r.text)       # its own entry in a password manager
+        self.choose_password()
+        r = page(self.client)
+        self.assertIn('value="admin"', r.text)
+        self.assertNotIn("{{", r.text)
         with patch.object(appstore, "URL", ""):
             self.assertEqual(page(self.client).headers["location"], "/admin")
 

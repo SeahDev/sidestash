@@ -105,7 +105,8 @@ class Vault:
             self.lock()
             raise
 
-    def unlock(self, passphrase: str) -> None:
+    def _open(self, passphrase: str) -> tuple[bytes, bytes, bytes]:
+        """What's in the file, with its key and salt. Changes nothing."""
         try:
             if self.path.stat().st_size > MAX_SIZE:
                 raise VaultError("The vault file is damaged.")
@@ -122,6 +123,10 @@ class Vault:
             data = AESGCM(key).decrypt(nonce, body, header)
         except InvalidTag:
             raise wrong from None
+        return data, key, salt
+
+    def unlock(self, passphrase: str) -> None:
+        data, key, salt = self._open(passphrase)
         empty(self.folder)
         try:
             unpack(data, self.folder)
@@ -130,13 +135,29 @@ class Vault:
             raise
         self._key, self._salt = key, salt
 
+    def change(self, old: str, new: str) -> None:
+        """Make `new` the passphrase. A locked vault stays locked, and nothing is unpacked."""
+        if len(new) < MIN_PASSPHRASE:
+            raise VaultError(f"Use a passphrase of at least {MIN_PASSPHRASE} characters.", "too_short")
+        data, _, _ = self._open(old)
+        if self.unlocked:
+            data = pack(self.folder)      # may be newer than the file, if a save failed
+        salt = os.urandom(SALT)
+        key = derive(new, salt)
+        self._write(data, key, salt)
+        if self.unlocked:
+            self._key, self._salt = key, salt
+
     def save(self) -> None:
-        """Replace the file in one step, so an interrupted save leaves the old one whole."""
         if not self.unlocked:
             raise VaultError("The vault is locked.")
+        self._write(pack(self.folder), self._key, self._salt)
+
+    def _write(self, data: bytes, key: bytes, salt: bytes) -> None:
+        """Replace the file in one step, so an interrupted save leaves the old one whole."""
         nonce = os.urandom(NONCE)
-        header = MAGIC + self._salt + nonce
-        blob = header + AESGCM(self._key).encrypt(nonce, pack(self.folder), header)
+        header = MAGIC + salt + nonce
+        blob = header + AESGCM(key).encrypt(nonce, data, header)
         if len(blob) > MAX_SIZE:
             raise VaultError("The vault would be too big to save.")
         tmp = self.path.with_suffix(".tmp")

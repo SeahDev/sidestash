@@ -1,8 +1,8 @@
 """Uploads, sign-in and pages: what must hold whichever way the code behind them is arranged."""
 import asyncio
 import atexit
-import base64
 import io
+import json
 import os
 import plistlib
 import shutil
@@ -17,11 +17,11 @@ from fastapi.testclient import TestClient
 
 
 def setUpModule():
-    global enrich, ingest, main, store_mod, uploads
+    global enrich, ingest, main, password, store_mod, uploads
     data = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, data, True)   # other test modules may share the imported app
     with patch.dict(os.environ, {"DATA_DIR": data, "UPDATE_CHECK_HOURS": "0"}):
-        from app import enrich, ingest, main, uploads
+        from app import enrich, ingest, main, password, uploads
         from app import store as store_mod
     for d in (store_mod.IPA_DIR, store_mod.ICON_DIR, store_mod.TMP_DIR, uploads.UPLOAD_DIR):
         d.mkdir(parents=True, exist_ok=True)
@@ -34,7 +34,6 @@ def ipa(**info):
     return out.getvalue()
 
 
-ADMIN = {"Authorization": "Basic " + base64.b64encode(b"admin:pw").decode(), "X-Sidestash": "1"}
 GOOD = {"CFBundleIdentifier": "com.example.dash", "CFBundleShortVersionString": "2.0", "CFBundleName": "Dash"}
 
 
@@ -53,7 +52,7 @@ class DashboardTests(unittest.TestCase):
             return [{"tag_name": "v1.1", "body": "newer"}, {"tag_name": "v1.0", "name": None, "body": "older"}]
 
         for target, name, value in (
-            (main, "ADMIN_USER", "admin"), (main, "ADMIN_PASSWORD", "pw"), (main, "ADMIN_TOKEN", "token"),
+            (main, "ADMIN_USER", "admin"), (password, "FROM_ENV", "pw"), (password, "COST", {"n": 16, "r": 8, "p": 1}), (main, "ADMIN_TOKEN", "token"),
             (main, "FAIL_LIMIT", 3), (enrich, "appstore_lookup", lookup),
             (enrich, "github_releases", releases),
         ):
@@ -65,6 +64,7 @@ class DashboardTests(unittest.TestCase):
         store_mod.store.data["apps"].clear()
         main._failures.clear()
         self.addCleanup(main._failures.clear)
+        self.addCleanup(password.FILE.unlink, missing_ok=True)
 
     def client(self, **headers):
         c = TestClient(main.app, headers=headers, follow_redirects=False)
@@ -72,11 +72,16 @@ class DashboardTests(unittest.TestCase):
         self.addCleanup(c.__exit__, None, None, None)
         return c
 
+    def signed_in(self):
+        c = self.client(**{"X-Sidestash": "1"})
+        c.cookies.set(main.SESSION_COOKIE, main._new_session())
+        return c
+
     def leftovers(self):
         return sorted(p.name for p in store_mod.TMP_DIR.iterdir())
 
     def test_a_refused_upload_leaves_no_file_behind(self):
-        c = self.client(**ADMIN)
+        c = self.signed_in()
         cut_short = ipa(**GOOD).replace(b"</plist>", b"</plis")     # a bad checksum
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w") as z:
@@ -111,7 +116,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.leftovers(), [])
 
     def test_upload_is_published_once(self):
-        c = self.client(**ADMIN)
+        c = self.signed_in()
         first = c.post("/api/upload", files={"file": ("a.ipa", ipa(**GOOD))})
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual((store_mod.IPA_DIR / first.json()["file"]).read_bytes(), ipa(**GOOD))
@@ -137,7 +142,7 @@ class DashboardTests(unittest.TestCase):
                 "id": f"v{i}", "bundleIdentifier": "com.example.dash", "version": "2.0", "tweakVersion": tweak,
                 "date": "2026-01-01T00:00:00Z", "file": "x/none.ipa", "size": 1, "published": True})
         app["kind"] = "own"
-        c = self.client(**ADMIN)
+        c = self.signed_in()
         self.assertEqual(c.put("/api/apps/com.example.dash", json={"kind": "tweak"}).status_code, 200)
         self.assertEqual(sorted(self.lookups), ["App Store", "GitHub"])
         notes = [v["localizedDescription"] for v in store_mod.store.data["versions"]]
@@ -165,7 +170,7 @@ class DashboardTests(unittest.TestCase):
     def test_saved_notes_survive_a_failed_lookup(self):
         v = self.add_version("v", "2.0", "2026-01-01T00:00:00Z", github_release={"tag": "v1.0", "body": "kept"},
                              localizedDescription="edited")
-        c = self.client(**ADMIN)
+        c = self.signed_in()
 
         async def none(*_):
             return None
@@ -186,7 +191,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_a_repo_address_is_saved_as_owner_and_name(self):
         app = store_mod.store.ensure_app("com.example.dash", "Dash")
-        c = self.client(**ADMIN)
+        c = self.signed_in()
         body = {"github_repo": "https://github.com/x/y/", "build": {"fork_repo": "github.com/me/builds.git", "workflow": "a.yml"}}
         self.assertEqual(c.put("/api/apps/com.example.dash", json=body).status_code, 200)
         self.assertEqual((app["github_repo"], app["build"]["fork_repo"]), ("x/y", "me/builds"))
@@ -202,7 +207,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_images_go_when_nothing_uses_them(self):
         app = store_mod.store.ensure_app("com.example.dash", "Dash")
-        c = self.client(**ADMIN)
+        c = self.signed_in()
         before = set(store_mod.ICON_DIR.iterdir())
         images = lambda: {f"/icons/{p.name}" for p in set(store_mod.ICON_DIR.iterdir()) - before}
         send = lambda path: c.post(path, files={"file": ("a.png", b"png")}).json()
@@ -264,14 +269,82 @@ class DashboardTests(unittest.TestCase):
             save.assert_called_once()
         self.assertEqual(app["build"]["inputs"], {"ipa_url": ""})
 
-    def test_wrong_passwords_lock_out_both_ways_in(self):
+    def login(self, c, pw, user="admin"):
+        return c.post("/login", data={"username": user, "password": pw}).headers["location"].removeprefix("/login?error=")
+
+    def test_wrong_passwords_lock_out_every_way_in(self):
+        c = self.signed_in()
+        self.assertEqual(self.login(c, "no"), "wrong")
+        self.assertEqual(self.login(c, "pw", "someone"), "wrong")
+        self.assertEqual(c.post("/api/password", json={"current": "no", "new": "long enough now"}).status_code, 409)
+        self.assertEqual(self.login(c, "pw"), "locked")
+        r = c.post("/api/password", json={"current": "pw", "new": "long enough now"})
+        self.assertIn("Too many", r.json()["detail"])
+        self.assertFalse(password.is_saved())
+        self.assertEqual(c.get("/api/state").status_code, 200)       # signed in already
+
+    def test_a_burst_of_guesses_is_counted_one_by_one(self):
+        c, tried = self.client(), []
+
+        def slow(pw):
+            tried.append(pw)
+            threading.Event().wait(0.02)
+            return False
+        with patch.object(password, "matches", slow):
+            threads = [threading.Thread(target=self.login, args=(c, "no")) for _ in range(12)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+        self.assertEqual(len(tried), main.FAIL_LIMIT)
+
+    def test_a_password_in_the_request_is_not_accepted(self):
+        self.assertEqual(self.client().get("/api/state", auth=("admin", "pw")).status_code, 401)
+
+    def test_choosing_a_password(self):
+        here, other, new = self.signed_in(), self.signed_in(), "a new long password"
+        self.assertEqual(here.get("/api/state").json()["password"], "env")
+        change = lambda c, **body: c.post("/api/password", json=body)
+        for body in ({}, {"current": "pw"}, {"current": "pw", "new": ""}, {"current": "pw", "new": 5}, {"current": "pw", "new": "short"},
+                     {"current": "pw", "new": "x" * 1025}, {"current": new, "new": new}):
+            self.assertEqual(change(here, **body).status_code, 400, body)
+        with patch.object(password.os, "replace", side_effect=OSError):
+            self.assertEqual(change(here, current="pw", new=new).status_code, 500)
+        self.assertEqual(self.login(self.client(), "pw"), "/admin")
+        r = change(here, current="pw", new=new)
+        self.assertEqual((r.status_code, r.json()), (200, {"ok": True, "vault": "none"}))
+        self.assertEqual(here.get("/api/state").json()["password"], "env_left")
+        self.assertEqual(other.get("/api/state").status_code, 401)
         c = self.client()
-        wrong = lambda: c.post("/login", data={"username": "admin", "password": "no"}).headers["location"]
-        self.assertEqual(wrong(), "/login?error=wrong")
-        self.assertEqual(c.get("/api/state", auth=("admin", "no")).status_code, 401)
-        self.assertEqual(wrong(), "/login?error=wrong")
-        self.assertEqual(wrong(), "/login?error=locked")
-        self.assertEqual(c.get("/api/state", auth=("admin", "pw")).status_code, 429)
+        self.assertEqual((self.login(c, "pw"), self.login(c, new)), ("wrong", "/admin"))
+        self.assertEqual(password.FILE.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(new, password.FILE.read_text())
+        with zipfile.ZipFile(io.BytesIO(here.get("/api/backup").content)) as z:
+            self.assertNotIn("admin.json", z.namelist())
+            self.assertNotIn(json.loads(password.FILE.read_text())["hash"], z.read("db.json").decode())
+        with patch.object(password, "FROM_ENV", ""):
+            self.assertEqual(here.get("/api/state").json()["password"], "saved")
+        password.FILE.unlink()                              # how you start over
+        self.assertEqual(self.login(self.client(), "pw"), "/admin")
+
+    def test_a_damaged_password_file_never_brings_the_old_password_back(self):
+        password.save("a new long password")
+        for damage in ("", "{}", "[]", '{"salt": "zz"}', password.FILE.read_text().replace('"n": 16', '"n": 15')):
+            password.FILE.write_text(damage)
+            main._failures.clear()
+            self.assertEqual(self.login(self.client(), "pw"), "wrong", damage)
+            self.assertEqual(self.login(self.client(), "a new long password"), "wrong", damage)
+
+    def test_no_password_means_no_way_in(self):
+        with patch.object(password, "FROM_ENV", ""):
+            c = self.client()
+            self.assertEqual(self.login(c, ""), "wrong")
+            c.cookies.set(main.SESSION_COOKIE, "v1.9999999999.00")
+            self.assertEqual(c.get("/api/state").status_code, 401)
+
+    def test_the_real_cost(self):
+        with patch.object(password, "COST", {"n": 2**17, "r": 8, "p": 1}):
+            password.save("a new long password")
+        self.assertTrue(password.matches("a new long password"))
+        self.assertFalse(password.matches("a new long passworD"))
 
     def test_made_up_addresses_run_into_the_total(self):
         c = self.client()
@@ -285,11 +358,8 @@ class DashboardTests(unittest.TestCase):
 
     def test_a_right_password_clears_the_count_and_other_sites_are_refused(self):
         c = self.client()
-        c.get("/api/state", auth=("admin", "no"))
-        self.assertEqual(c.get("/api/state", auth=("admin", "pw")).status_code, 200)
+        self.assertEqual((self.login(c, "no"), self.login(c, "pw")), ("wrong", "/admin"))
         self.assertEqual(main._failures, {})
-        self.assertEqual(c.put("/api/source", json={}, auth=("admin", "pw")).status_code, 403)
-        self.assertEqual(c.post("/login", data={"username": "admin", "password": "pw"}).headers["location"], "/admin")
         self.assertEqual(c.put("/api/source", json={}).status_code, 403)
         self.assertEqual(c.put("/api/source", json={}, headers={"X-Sidestash": "1"}).status_code, 200)
 
@@ -297,11 +367,12 @@ class DashboardTests(unittest.TestCase):
         c = self.client()
         pages = [c.get("/", headers={"Accept": "text/html"}), c.get("/login")]
         c.post("/login", data={"username": "admin", "password": "pw"})
-        pages.append(c.get("/admin"))
+        pages += [c.get("/admin"), c.get("/password")]
         for r in pages:
             self.assertEqual(r.status_code, 200)
             self.assertIn("--accent:#0071e3", r.text)
             self.assertNotIn("@include", r.text)
+            self.assertNotRegex(r.text, r"\{\{\w+\}\}")
 
 
 if __name__ == "__main__":
