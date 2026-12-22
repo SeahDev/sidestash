@@ -1,6 +1,8 @@
-"""Get from App Store on the Sidestash side, against the pretend container in fake_companion.py."""
+"""Apps from the App Store, on the Sidestash side, against the pretend container in fake_companion.py."""
 import atexit
 import base64
+import io
+import json
 import logging
 import os
 import plistlib
@@ -8,6 +10,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import zipfile
 from unittest.mock import patch
 
 import httpx
@@ -17,12 +20,12 @@ from tests import fake_companion as fake
 
 
 def setUpModule():
-    global appstore, main, uploads, store_mod
+    global appstore, builds, main, uploads, store_mod
     data = tempfile.mkdtemp()
     # removed at exit, not after this module: later test modules share the imported app
     atexit.register(shutil.rmtree, data, True)
     with patch.dict(os.environ, {"DATA_DIR": data, "UPDATE_CHECK_HOURS": "0"}):
-        from app import appstore, main, uploads
+        from app import appstore, builds, main, uploads
         from app import store as store_mod
     for d in (store_mod.IPA_DIR, store_mod.ICON_DIR, store_mod.TMP_DIR, uploads.UPLOAD_DIR):
         d.mkdir(parents=True, exist_ok=True)
@@ -45,19 +48,26 @@ class AppStoreTests(unittest.TestCase):
         self.fake = fake.make_app(delay=0, name_delay=0)
         for target, name, value in (
             (appstore, "URL", "http://companion"), (appstore, "TOKEN", fake.TOKEN), (appstore, "PAUSE", 0.01),
-            (appstore, "TRANSPORT", httpx.ASGITransport(self.fake)), (appstore, "_job", None),
-            (appstore, "_task", None), (main, "ADMIN_TOKEN", "admin-token"),
-            (main, "ADMIN_USER", "admin"), (main, "ADMIN_PASSWORD", "pw"), (main, "PUBLIC_URL", ""),
+            (appstore, "TRANSPORT", httpx.ASGITransport(self.fake)), (main, "ADMIN_TOKEN", "admin-token"),
+            (builds, "GITHUB_TOKEN", "github-token"), (builds, "UNLOCK_POLL", 0.01), (builds, "POLL_SECONDS", 0.01),
+            (main, "ADMIN_USER", "admin"), (main, "ADMIN_PASSWORD", "pw"), (main, "PUBLIC_URL", "https://source.example.com"),
         ):
             p = patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
-        self.addCleanup(patch.stopall)
+        self.sent, self.asked_github, self.run = [], [], ("in_progress", None)
+        self.runs, self.dispatch, self.offline = [], None, False
+        client = httpx.AsyncClient
+        p = patch.object(builds.httpx, "AsyncClient", lambda **kw: client(**kw) if "base_url" in kw else
+                         client(transport=httpx.MockTransport(self.github), **{k: v for k, v in kw.items() if k != "transport"}))
+        p.start()
+        self.addCleanup(p.stop)
         store = store_mod.store
         store.data["apps"].clear()
-        store.data["uploads"] = []
+        store.data["uploads"], store.data["builds"] = [], []
         app_ = store.ensure_app("com.example.tweak", "Tweak")
         app_["appstore_bundle_id"] = self.BUNDLE
+        app_["build"] = {"fork_repo": "owner/builds", "workflow": "x.yml", "ref": "main"}
         self.log = Records()
         root = logging.getLogger()
         level = root.level
@@ -74,15 +84,37 @@ class AppStoreTests(unittest.TestCase):
         self.replies.append(r.text + str(r.headers))
         return r
 
-    def fetch(self, **body):
-        r = self.call("POST", "/api/appstore/fetch", json={"app_id": "com.example.tweak", **body})
-        self.assertEqual(r.status_code, 202, r.text)
+    def start(self, choice="appstore:latest"):
+        r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": choice, "ref": "v1"}})
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["id"]
+
+    def until(self, build_id, *statuses):
         for _ in range(500):
-            job = self.call("GET", f"/api/appstore/jobs/{r.json()['id']}").json()
-            if job["state"] in ("ready", "failed"):
-                return job
+            build = store_mod.store.find_build(build_id)
+            if build["status"] in statuses:
+                return dict(build)
             time.sleep(0.01)
-        self.fail("the fetch never finished")
+        self.fail(f"still {build['status']}")
+
+    def fetch(self, choice="appstore:latest"):
+        """A build that takes the app from the App Store: how it stands once GitHub has it, or it failed."""
+        return self.until(self.start(choice), "in_progress", "failed")
+
+    def github(self, request):
+        if request.method == "POST" and request.url.path.endswith("/dispatches"):
+            self.sent.append(json.loads(request.content)["inputs"])
+            self.asked_github.append(str(request.headers) + request.content.decode())
+            if self.dispatch:
+                return self.dispatch(request)
+            return httpx.Response(200, json={"workflow_run_id": 42, "html_url": "https://github.com/run"})
+        if request.url.path.endswith("/runs/42"):
+            return httpx.Response(200, json={"status": self.run[0], "conclusion": self.run[1]})
+        if request.url.path.endswith("/cancel"):
+            if self.offline:
+                raise httpx.ConnectTimeout("", request=request)
+            return httpx.Response(202)
+        return httpx.Response(200, json={"workflow_runs": self.runs})
 
     def assert_nothing_kept(self):
         self.assertEqual(list(store_mod.TMP_DIR.glob("appstore-*")), [])
@@ -106,8 +138,8 @@ class AppStoreTests(unittest.TestCase):
         with patch.object(appstore, "URL", ""):
             self.assertFalse(self.call("GET", "/api/state").json()["appstore_ready"])
             self.assertEqual(self.call("GET", "/api/appstore/status").status_code, 404)
-            r = self.call("POST", "/api/appstore/fetch", json={"app_id": "com.example.tweak"})
-            self.assertEqual(r.status_code, 404)
+            r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": "appstore:latest"}})
+            self.assertEqual(r.status_code, 400)
         self.assertEqual(self.fake.state.log, [])
 
     def test_state_never_calls_the_companion(self):
@@ -119,7 +151,9 @@ class AppStoreTests(unittest.TestCase):
             with TestClient(main.app, headers=self.AUTH) as started:
                 self.assertEqual(started.get("/source.json").status_code, 200)
             self.assertEqual(self.call("GET", "/api/appstore/status").json()["state"], "unreachable")
-            self.assertEqual(self.fetch()["error"]["code"], "unreachable")
+            r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": "appstore:latest"}})
+            self.assertEqual(r.status_code, 400)
+            self.assertIn("can't reach", r.json()["detail"])
             self.assert_rest_works()
         self.assert_token_hidden()
 
@@ -127,10 +161,8 @@ class AppStoreTests(unittest.TestCase):
         self.fake.state.mode = "locked"
         status = self.call("GET", "/api/appstore/status").json()
         self.assertEqual(status["state"], "locked")
-        self.assertIn("appstore unlock", status["message"])
-        self.assertEqual(self.fetch()["error"]["code"], "locked")
         r = self.call("GET", "/api/appstore/versions?app_id=com.example.tweak")
-        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.status_code, 409)
         self.assert_rest_works()
 
     def test_unlock(self):
@@ -201,33 +233,325 @@ class AppStoreTests(unittest.TestCase):
         bad = self.call("GET", "/api/appstore/versions?app_id=com.example.tweak&before=abc")
         self.assertEqual(bad.status_code, 400)
 
-    def test_successful_fetch(self):
-        job = self.fetch(version_id="900000007", bundle_id="com.attacker.app", acquire=True)
-        self.assertEqual(job["state"], "ready", job)
-        self.assertEqual(job["version"], "21.7.1")
-        # the bundle ID is the app's configured one, whatever the browser says
+    def test_build_gets_the_app_and_starts(self):
+        build = self.fetch("appstore:900000007:21.7.1")
+        self.assertEqual((build["status"], build["got"], build["run_id"]), ("in_progress", "21.7.1", 42), build)
+        self.assertEqual(self.fake.state.last["version_id"], "900000007")
         self.assertEqual(self.fake.state.last["bundle_id"], self.BUNDLE)
-        self.assertTrue(self.fake.state.last["acquire"])
+        self.assertFalse(self.fake.state.last["acquire"])
         self.assertEqual(self.fake.state.jobs, {})     # removed from the companion
-        self.assertTrue(job["url"].startswith("http://testserver/base/"))
-        self.assertEqual(self.client.get(job["url"]).status_code, 200)
+        link = self.sent[0]["ipa_url"]
+        self.assertTrue(link.startswith("https://source.example.com/base/"), link)
+        self.assertEqual(self.client.get(link.removeprefix("https://source.example.com")).status_code, 200)
+        self.assertEqual(self.sent[0]["ref"], "v1")
+        # the choice is remembered, not the link, which stops working after the build
+        self.assertEqual(store_mod.store.data["apps"]["com.example.tweak"]["build"]["inputs"]["ipa_url"], "appstore:900000007:21.7.1")
         self.assertEqual(list(store_mod.TMP_DIR.glob("appstore-*")), [])
+        self.assertNotIn(fake.TOKEN, "".join(self.asked_github))
         self.assert_token_hidden()
 
-    def test_bad_version_id(self):
-        r = self.call("POST", "/api/appstore/fetch", json={"app_id": "com.example.tweak", "version_id": "1; rm"})
+    def test_locked_build_continues_once_unlocked(self):
+        self.fake.state.mode = "locked"
+        build = self.start()
+        time.sleep(0.05)
+        self.assertEqual(self.until(build, "locked")["pending"], True)
+        self.assertEqual(self.sent, [])
+        self.call("POST", "/api/appstore/unlock", json={"passphrase": fake.PASSPHRASE})
+        self.assertEqual(self.until(build, "in_progress", "failed")["status"], "in_progress")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_restart_resumes_a_waiting_build(self):
+        self.fake.state.mode = "locked"
+        build = self.start()
+        self.client.__exit__(None, None, None)
+        self.assertEqual(store_mod.store.find_build(build)["status"], "locked")
+        self.fake.state.mode = "ready"
+        self.client.__enter__()
+        self.assertEqual(self.until(build, "in_progress", "failed")["status"], "in_progress")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_restart_never_starts_a_second_run(self):
+        build = self.fetch()
+        self.client.__exit__(None, None, None)
+        store_mod.store.find_build(build["id"]).update(status="starting", run_id=None)
+        self.client.__enter__()
+        self.until(build["id"], "queued")
+        time.sleep(0.05)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_try_again_reuses_the_app_or_gets_a_new_one(self):
+        self.run = ("completed", "failure")
+        first = self.until(self.start(), "failed")
+        again = lambda b: self.until(self.call("POST", f"/api/builds/{b['id']}/rerun").json()["id"], "failed")
+        second = again(first)
+        self.assertEqual(self.sent[0], self.sent[1])
+        self.assertEqual(self.fake.state.log.count("POST /fetch"), 1)
+        for u in list(store_mod.store.data["uploads"]):
+            uploads.remove(u["id"])
+        again(second)
+        self.assertNotEqual(self.sent[1]["ipa_url"], self.sent[2]["ipa_url"])
+        self.assertEqual(self.fake.state.log.count("POST /fetch"), 2)
+
+    def test_private_link_stays_on_the_server(self):
+        self.run = ("completed", "failure")
+        build = self.until(self.start(), "failed")
+        token = self.sent[0]["ipa_url"].split("/base/")[1].split("/")[0]
+        self.call("GET", "/api/state")
+        self.call("POST", f"/api/builds/{build['id']}/retry")
+        self.until(self.call("POST", f"/api/builds/{build['id']}/rerun").json()["id"], "failed")
+        self.assertNotIn(token, "".join(self.replies + self.log.lines))
+
+    def test_changed_settings_do_not_change_a_waiting_build(self):
+        self.fake.state.mode = "locked"
+        build = self.start()
+        app_ = store_mod.store.data["apps"]["com.example.tweak"]
+        app_["appstore_bundle_id"] = "com.example.swapped"
+        self.fake.state.mode = "ready"
+        self.until(build, "in_progress")
+        self.assertEqual(self.fake.state.last["bundle_id"], self.BUNDLE)
+
+    def test_try_again_after_changing_the_app_gets_the_new_one(self):
+        self.run = ("completed", "failure")
+        build = self.until(self.start(), "failed")
+        store_mod.store.data["apps"]["com.example.tweak"]["appstore_bundle_id"] = "com.example.swapped"
+        self.until(self.call("POST", f"/api/builds/{build['id']}/rerun").json()["id"], "failed")
+        self.assertEqual(self.fake.state.last["bundle_id"], "com.example.swapped")
+
+    def test_github_may_have_started_a_run_without_answering(self):
+        def lost(request):
+            self.runs = [{"id": 42, "html_url": "u", "status": "queued"}]
+            raise httpx.ReadTimeout("", request=request)
+        self.dispatch = lost
+        build = self.until(self.start(), "in_progress", "failed")
+        self.assertEqual((build["status"], build["run_id"], len(self.sent)), ("in_progress", 42, 1))
+
+    def test_refused_run_is_never_matched_to_another(self):
+        self.dispatch = lambda r: httpx.Response(422, json={"message": "no such branch"})
+        build = self.until(self.start(), "failed")
+        self.runs = [{"id": 99, "html_url": "u", "status": "queued"}]
+        self.assertEqual(self.call("POST", f"/api/builds/{build['id']}/retry").status_code, 400)
+        self.dispatch = None
+        self.until(self.call("POST", f"/api/builds/{build['id']}/rerun").json()["id"], "in_progress")
+
+    def test_two_builds_never_share_a_run(self):
+        self.dispatch = lambda r: httpx.Response(204)
+        both = [self.start("https://a.example/a.ipa"), self.start("https://a.example/a.ipa")]
+        self.runs = [{"id": n, "html_url": "u", "status": "queued"} for n in (42, 43)]
+        for _ in range(500):
+            ids = {store_mod.store.find_build(b)["run_id"] for b in both}
+            if None not in ids:
+                break
+            time.sleep(0.01)
+        self.assertEqual(ids, {42, 43})
+
+    def test_run_belongs_to_the_build_still_starting(self):
+        """A lost answer must not let one build take the run another is just being told about."""
+        def lost(request):
+            raise httpx.ReadTimeout("", request=request)
+        self.dispatch = lost
+        first = self.start()
+        self.until(first, "queued")
+        starting = {**store_mod.store.find_build(first), "id": "other", "status": "starting"}
+        store_mod.store.data["builds"].append(starting)
+        self.runs = [{"id": 42, "html_url": "u", "status": "queued"}]
+        time.sleep(0.05)
+        self.assertIsNone(store_mod.store.find_build(first)["run_id"])
+        starting.update(status="done", run_id=42)
+        time.sleep(0.05)
+        self.assertIsNone(store_mod.store.find_build(first)["run_id"])
+
+    def test_only_a_run_from_the_same_branch_and_time_matches(self):
+        self.dispatch = lambda r: httpx.Response(204)
+        build = self.start()
+        run = {"id": 42, "html_url": "u", "status": "queued", "head_branch": "main", "created_at": builds.now_iso()}
+        self.runs = [{**run, "id": 40, "head_branch": "other"}, {**run, "id": 41, "created_at": "2099-01-01T00:00:00Z"}]
+        time.sleep(0.05)
+        self.assertIsNone(store_mod.store.find_build(build)["run_id"])
+        self.assertEqual(self.call("POST", f"/api/builds/{build}/cancel").status_code, 400)
+        self.runs.append(run)
+        self.assertEqual(self.until(build, "in_progress")["run_id"], 42)
+
+    def test_unfinished_download_is_only_used_for_its_own_input(self):
+        self.fake.state.mode = "locked"
+        r = self.call("POST", "/api/apps/com.example.tweak/build",
+                      json={"inputs": {"ipa_url": "appstore:900000001", "ipa_url_2": "appstore:900000002"}})
+        build = store_mod.store.find_build(r.json()["id"])
+        old = {"id": "old", "bundle_id": self.BUNDLE, "version_id": "900000002", "started": 0, "stopped": False}
+        self.fake.state.jobs["old"] = old
+        build["remote"] = ["ipa_url_2", "old"]
+        self.fake.state.mode = "ready"
+        self.until(build["id"], "in_progress")
+        self.assertIn("_21.1.1.ipa", self.sent[0]["ipa_url"])
+        self.assertIn("_21.2.1.ipa", self.sent[0]["ipa_url_2"])
+
+    def test_uploads_from_before_the_private_mark_stay_hidden(self):
+        old = {"stored": "x", "added_ts": time.time(), "bundleIdentifier": "com.a", "version": "1.0"}
+        store_mod.store.data["uploads"] = [{**old, "id": "x", "token": "FETCHED", "filename": "com.a_1.0.ipa"},
+                                           {**old, "id": "y", "token": "UPLOADED", "filename": "mine.ipa"}]
+        store_mod.store.migrate()
+        state = self.client.get("/api/state").text
+        self.assertNotIn("FETCHED", state)
+        self.assertIn("UPLOADED", state)      # your own still works after the update
+
+    def test_runs_match_a_tag_and_builds_saved_without_a_branch(self):
+        self.dispatch = lambda r: httpx.Response(204)
+        config = store_mod.store.data["apps"]["com.example.tweak"]["build"]
+        run = {"html_url": "u", "status": "queued", "head_branch": "v1.0", "created_at": builds.now_iso()}
+        config["ref"] = "refs/tags/v1.0"
+        build = self.start()
+        self.until(build, "queued")
+        self.runs = [{**run, "id": 42}]
+        self.assertEqual(self.until(build, "in_progress")["run_id"], 42)
+        self.runs = []
+        build = self.start()
+        self.until(build, "queued")
+        del store_mod.store.find_build(build)["ref"]
+        self.runs = [{**run, "id": 43}]
+        for _ in range(500):
+            if store_mod.store.find_build(build)["run_id"]:
+                break
+            time.sleep(0.01)
+        self.assertEqual(store_mod.store.find_build(build)["run_id"], 43)
+
+    def test_github_out_of_reach_says_so(self):
+        def down(request):
+            raise httpx.ConnectError("", request=request)
+        self.dispatch = down
+        r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": "https://a.example/a.ipa"}})
         self.assertEqual(r.status_code, 400)
+        self.assertIn("reach GitHub", r.json()["detail"])
+
+    def test_cancel_while_asking_the_companion_leaves_nothing_running(self):
+        real, asked = appstore._call, []
+        async def slow(client, method, path, **kw):
+            reply = await real(client, method, path, **kw)
+            if path == "/fetch":
+                asked.append(1)
+                await appstore.asyncio.sleep(0.2)      # the job runs, but its answer is still on the way
+            return reply
+        with patch.object(appstore, "_call", slow):
+            build = self.start()
+            while not asked:
+                time.sleep(0.005)
+            self.assertEqual(self.call("POST", f"/api/builds/{build}/cancel").status_code, 200)
+        self.assertEqual(self.fake.state.jobs, {})
+        self.assertEqual(self.sent, [])
+
+    def test_a_wait_that_ends_locked_never_counts_as_unlocked(self):
+        self.fake.state.mode = "locked"
+        build = self.start()
+        self.call("POST", f"/api/builds/{build}/cancel")
+        self.assertEqual(store_mod.store.find_build(build)["vault"], "locked")
+        build = self.start()
+        self.fake.state.mode = "ready"
+        self.assertEqual(self.until(build, "in_progress")["vault"], "unlocked")
+
+    def test_run_that_never_appears(self):
+        self.dispatch = lambda r: httpx.Response(204)
+        with patch.object(builds, "NO_RUN", builds.dt.timedelta(seconds=0.05)):
+            self.assertIn("never listed", self.until(self.start(), "failed")["error"])
+
+    def test_crash_picks_the_same_download_up_again(self):
+        self.fake = fake.make_app(delay=60)
+        with patch.object(appstore, "TRANSPORT", httpx.ASGITransport(self.fake)):
+            build = self.start()
+            for _ in range(500):
+                if store_mod.store.find_build(build).get("remote"):
+                    break
+                time.sleep(0.01)
+            with patch.object(appstore, "_call", side_effect=appstore.AppStoreError("unreachable")):
+                self.client.__exit__(None, None, None)      # it can't tell the companion to stop
+            self.assertEqual(len(self.fake.state.jobs), 1)
+            self.fake.state.last["started"] -= 1000         # done meanwhile
+            self.client.__enter__()
+            self.assertEqual(self.until(build, "in_progress", "failed")["status"], "in_progress")
+        self.assertEqual(self.fake.state.log.count("POST /fetch"), 1)
+
+    def test_app_store_links_never_leave_through_state_or_a_backup(self):
+        self.run = ("completed", "failure")
+        self.until(self.start(), "failed")
+        token = store_mod.store.data["uploads"][0]["token"]
+        db = lambda: zipfile.ZipFile(io.BytesIO(self.client.get("/api/backup").content)).read("db.json").decode()
+        self.assertNotIn(token, db())
+        self.assertEqual(self.client.delete("/api/apps/com.example.tweak").status_code, 200)
+        self.assertNotIn(token, self.client.get("/api/state").text + db())
+        self.assertEqual(store_mod.store.data["uploads"], [])
+
+    def test_cancel_while_github_is_unreachable_keeps_watching(self):
+        build = self.until(self.start(), "in_progress")["id"]
+        self.offline = True
+        self.assertEqual(self.call("POST", f"/api/builds/{build}/cancel").status_code, 400)
+        self.run = ("completed", "failure")
+        self.assertEqual(self.until(build, "failed")["conclusion"], "failure")
+
+    def test_try_again_with_a_good_copy_needs_no_companion(self):
+        self.run = ("completed", "failure")
+        build = self.until(self.start(), "failed")
+        self.fake.state.mode = "needs_login"
+        self.assertEqual(self.call("POST", f"/api/builds/{build['id']}/rerun").status_code, 200)
+
+    def test_locked_build_expires_even_across_a_restart(self):
+        self.fake.state.mode = "locked"
+        build = self.start()
+        self.client.__exit__(None, None, None)
+        store_mod.store.find_build(build)["started"] = "2020-01-01T00:00:00Z"
+        self.fake.state.mode = "ready"
+        self.client.__enter__()
+        self.assertIn("in time", self.until(build, "failed", "in_progress")["error"])
+        self.assertEqual(self.sent, [])
+
+    def test_two_builds_take_turns(self):
+        self.fake = fake.make_app(delay=0.05)
+        with patch.object(appstore, "TRANSPORT", httpx.ASGITransport(self.fake)):
+            for build in [self.start(), self.start()]:
+                self.assertEqual(self.until(build, "in_progress", "failed")["status"], "in_progress")
+        self.assertEqual(len(self.sent), 2)
+
+    def test_choices_that_cannot_work(self):
+        def refused(choice):
+            r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": choice}})
+            self.assertEqual(r.status_code, 400, r.text)
+            return r.json()["detail"]
+        for bad in ("appstore:1; rm", "appstore:", "appstore:1:<b>", "appstore:latest:x"):
+            self.assertIn("doesn't look right", refused(bad))
+        with patch.object(main, "PUBLIC_URL", "http://192.168.1.5:8080"):
+            self.assertIn("PUBLIC_URL", refused("appstore:latest"))
+        self.fake.state.mode = "needs_login"
+        self.assertIn("sign in again", refused("appstore:latest"))
+        self.assertNotIn("POST /fetch", self.fake.state.log)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(store_mod.store.data["builds"], [])
+
+    def test_your_own_link_never_asks_the_companion(self):
+        self.assertEqual(self.fetch("https://example.com/a.ipa")["status"], "in_progress")
+        self.assertEqual(self.sent[0]["ipa_url"], "https://example.com/a.ipa")
         self.assertEqual(self.fake.state.log, [])
+
+    def test_refused_run_of_your_own_link_is_reported_at_once(self):
+        self.dispatch = lambda r: httpx.Response(422, json={"message": "no such branch"})
+        r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": "https://a.example/a.ipa"}})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("no such branch", r.json()["detail"])
+        self.assertEqual(store_mod.store.data["builds"], [])
+
+    def test_update_check_asks_the_app_store(self):
+        asked = []
+        async def refresh(app):
+            asked.append(app["bundleIdentifier"])
+            raise RuntimeError("Apple is down")
+        with patch("app.upstream.refresh_appstore", refresh):
+            self.assertEqual(self.call("POST", "/api/updates/check").status_code, 200)
+        self.assertEqual(asked, ["com.example.tweak"])
 
     def test_wrong_bundle_is_rejected(self):
         self.fake.state.outcome = "wrong_bundle"
-        self.assertEqual(self.fetch()["error"]["code"], "wrong_app")
+        self.assertEqual(self.fetch()["error_code"], "wrong_app")
         self.assert_nothing_kept()
         self.assertEqual(self.fake.state.jobs, {})
 
     def test_account_data_is_rejected(self):
         self.fake.state.outcome = "account_data"
-        self.assertEqual(self.fetch()["error"]["code"], "account_data_found")
+        self.assertEqual(self.fetch()["error_code"], "account_data_found")
         self.assert_nothing_kept()
 
     def test_license_files_are_rejected(self):
@@ -238,41 +562,49 @@ class AppStoreTests(unittest.TestCase):
             appstore.verify(path, "a.b")
         self.assertEqual(error.exception.code, "account_data_found")
 
-    def test_companion_error_is_passed_on(self):
+    def test_app_not_on_the_account(self):
         self.fake.state.outcome = "not_owned"
-        job = self.fetch()
-        self.assertEqual(job["error"], {"code": "not_owned", "message": fake.ERRORS["not_owned"]})
+        build = self.fetch()
+        self.assertEqual((build["error_code"], build["error"]), ("not_owned", fake.ERRORS["not_owned"]))
+        self.assertFalse(self.fake.state.last["acquire"])
         self.assert_nothing_kept()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.call("POST", f"/api/builds/{build['id']}/retry").status_code, 400)
+        self.fake.state.outcome = "ok"
+        r = self.call("POST", f"/api/builds/{build['id']}/rerun?acquire=true")
+        self.assertEqual(self.until(r.json()["id"], "in_progress", "failed")["status"], "in_progress")
+        self.assertTrue(self.fake.state.last["acquire"])
 
-    def test_cancel_one_at_a_time_and_shutdown(self):
+    def test_cancel_stops_the_companion(self):
         self.fake = fake.make_app(delay=60)
         with patch.object(appstore, "TRANSPORT", httpx.ASGITransport(self.fake)):
-            job = self.call("POST", "/api/appstore/fetch", json={"app_id": "com.example.tweak"}).json()
+            build = self.start()
             for _ in range(500):
                 if self.fake.state.jobs:
                     break
                 time.sleep(0.01)
-            again = self.call("POST", "/api/appstore/fetch", json={"app_id": "com.example.tweak"})
-            self.assertEqual(again.status_code, 409)
-            self.assertEqual(self.call("GET", "/api/appstore/status").json()["running"]["id"], job["id"])
-            self.assertEqual(self.call("DELETE", f"/api/appstore/jobs/{job['id']}").status_code, 200)
+            self.assertEqual(self.call("POST", f"/api/builds/{build}/cancel").status_code, 200)
             self.assertEqual(self.fake.state.jobs, {})
-            self.assertEqual(self.call("GET", f"/api/appstore/jobs/{job['id']}").json()["error"]["code"], "cancelled")
+            self.assertEqual(self.until(build, "failed")["conclusion"], "cancelled")
         self.assert_nothing_kept()
-
-    def test_forgotten_job(self):
-        self.assertEqual(self.call("GET", "/api/appstore/jobs/abc").status_code, 404)
+        self.assertEqual(self.sent, [])
 
     def test_refused_token(self):
         with patch.object(appstore, "TOKEN", "wrong-" + fake.TOKEN):
-            self.assertEqual(self.fetch()["error"]["code"], "token")
+            r = self.call("POST", "/api/apps/com.example.tweak/build", json={"inputs": {"ipa_url": "appstore:latest"}})
+            self.assertIn("refused the token", r.json()["detail"])
         self.assert_token_hidden()
 
     def test_upload_token_cannot_use_the_apple_account(self):
         script = TestClient(main.app, headers={"Authorization": "Bearer admin-token"})
         self.assertEqual(script.get("/api/state").status_code, 200)
-        r = script.post("/api/appstore/fetch", json={"app_id": "com.example.tweak", "acquire": True})
-        self.assertEqual(r.status_code, 403)
+        body = {"inputs": {"ipa_url": " appstore:latest"}}
+        self.assertEqual(script.post("/api/apps/com.example.tweak/build", json=body).status_code, 403)
+        self.assertEqual(self.fake.state.log, [])
+        self.fake.state.outcome = "not_owned"
+        build = self.fetch()["id"]
+        self.fake.state.log.clear()
+        self.assertEqual(script.post(f"/api/builds/{build}/rerun?acquire=true").status_code, 403)
         self.assertEqual(script.get("/api/appstore/status").status_code, 403)
         self.assertEqual(self.fake.state.log, [])
 
@@ -310,7 +642,6 @@ class AppStoreTests(unittest.TestCase):
     def test_signed_out(self):
         signed_out = TestClient(main.app)
         for method, path in (("GET", "/api/appstore/status"), ("POST", "/api/appstore/unlock"), ("GET", "/api/appstore/versions?app_id=x"),
-                             ("POST", "/api/appstore/fetch"), ("GET", "/api/appstore/jobs/x"),
-                             ("DELETE", "/api/appstore/jobs/x")):
+                             ("POST", "/api/apps/com.example.tweak/build"), ("POST", "/api/builds/x/rerun")):
             self.assertEqual(signed_out.request(method, path, json={}).status_code, 401, path)
         self.assertEqual(self.fake.state.log, [])

@@ -29,18 +29,24 @@ def _list() -> list[dict]:
     return store.data.setdefault("uploads", [])
 
 
-def add(tmp: Path, original_name: str, meta: dict) -> dict:
+def add(tmp: Path, original_name: str, meta: dict, private: bool = False) -> dict:
+    """private: only the build that asked for it may know the link, so the dashboard isn't told."""
     stored = f"{new_id()}.ipa"
     tmp.rename(UPLOAD_DIR / stored)
     u = {
         "id": new_id(), "token": secrets.token_urlsafe(24), "stored": stored,
         "filename": re.sub(r"[^A-Za-z0-9._-]", "_", original_name) or "app.ipa",
         "bundleIdentifier": meta.get("bundleIdentifier", ""), "version": meta.get("version", ""),
-        "size": (UPLOAD_DIR / stored).stat().st_size, "added": now_iso(), "added_ts": time.time(),
+        "size": (UPLOAD_DIR / stored).stat().st_size, "added": now_iso(), "added_ts": time.time(), "private": private,
     }
     _list().append(u)
     store.save()
     return u
+
+
+def _fresh(u: dict, share: float = 1) -> bool:
+    """Whether an upload has used up less than this share of its time."""
+    return time.time() - u.get("added_ts", 0) <= MAX_AGE * share
 
 
 def find(token: str, filename: str, count: bool = True) -> Path | None:
@@ -51,7 +57,7 @@ def find(token: str, filename: str, count: bool = True) -> Path | None:
     u = next((u for u in _list() if secrets.compare_digest(u["token"].encode(), token.encode())), None)
     if not u or u["filename"] != filename:
         return None
-    if time.time() - u.get("added_ts", 0) > MAX_AGE:
+    if not _fresh(u):
         remove(u["id"])
         return None
     if count:
@@ -94,9 +100,16 @@ def remove_linked(values) -> None:
 
 def check_links(values) -> None:
     """Raise LookupError if these build inputs point to an upload that's gone."""
-    live = {u["token"] for u in _list() if time.time() - u.get("added_ts", 0) <= MAX_AGE}
+    live = {u["token"] for u in _list() if _fresh(u)}
     if any(m.group(1) not in live for v in values for m in LINK.finditer(str(v))):
         raise LookupError("The IPA you uploaded for this build has been deleted. Upload it again and start a new build.")
+
+
+def usable(link: str) -> bool:
+    """Whether a new build could still download this link, with time to spare."""
+    m = LINK.search(link)
+    return any(m and u["token"] == m.group(1) and u.get("downloads", 0) < MAX_DOWNLOADS
+               and _fresh(u, 0.75) for u in _list())
 
 
 async def prune_loop() -> None:
@@ -107,8 +120,7 @@ async def prune_loop() -> None:
 
 
 def prune() -> None:
-    cutoff = time.time() - MAX_AGE
-    for u in [u for u in _list() if u.get("added_ts", 0) < cutoff]:
+    for u in [u for u in _list() if not _fresh(u)]:
         remove(u["id"])
     forget_dead_links()   # also catches links whose upload was deleted by an older version
     store.save()

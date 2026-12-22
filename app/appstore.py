@@ -5,8 +5,9 @@ version list or one decrypted IPA, checks that file again itself, and puts it
 behind the same secret link Upload .ipa makes. It can pass on the vault's
 passphrase to unlock it, and never keeps or logs it. Blank settings turn this off.
 
-One fetch runs at a time and its state is only in memory: after a restart the
-dashboard is told to start again.
+A build asks for an app by using "appstore:latest" or "appstore:<version ID>" as its
+input. builds.py swaps that for a link from fetch() before it starts the run, so
+nothing here has to outlive a page or a restart. One fetch runs at a time.
 """
 import asyncio
 import errno
@@ -15,7 +16,6 @@ import os
 import plistlib
 import re
 import secrets
-import time
 import zipfile
 from pathlib import Path
 
@@ -33,28 +33,27 @@ TRANSPORT = None                 # tests put a fake companion here
 TIMEOUT = httpx.Timeout(30, connect=5)
 PAUSE = 2                        # seconds between polls
 LIMIT = 90 * 60                  # longest one fetch may take
-BUSY_TRIES = 10                  # the companion may still be letting go of the last job
+BUSY_TRIES = 900                 # half an hour: the companion may be finishing something else first
 LOST_TRIES = 15                  # polls in a row that may fail before giving up
 BUNDLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,154}")
 VERSION = re.compile(r"[0-9]{1,20}")
+CHOICE = re.compile(r"appstore:(?:latest|([0-9]{1,20})(?::[\w.() -]{0,40})?)")   # the version's name is only for show
 EMAIL = re.compile(r"[\w.+-]@[\w-]+\.\w")   # one character before the @: a longer match gets slow on long text
 ACCOUNT_KEYS = ("appleid", "username", "personid", "purchaserid", "dsid", "familyid", "accountinfo", "accountid")
 
 MESSAGES = {
     "no_vault": "The App Store container isn't set up yet. Open its Console and run: appstore setup",
-    "locked": "The App Store container is locked. Open its Console and run: appstore unlock",
+    "locked": "The App Store vault is locked.",
     "needs_model": "Import your UnfairPlay file into the App Store container first. The README has the command.",
     "needs_login": "Apple wants you to sign in again. Open the App Store container's Console and run: appstore login",
     "unreachable": "Sidestash can't reach the App Store container. Check that it's running.",
     "token": "The App Store container refused the token. Use the same APPSTORE_TOKEN in both containers.",
     "lost": "The App Store container lost this download (it may have been locked or restarted). Try again.",
-    "busy": "Sidestash is already getting an app. Wait for it, or stop it first.",
     "wrong_app": "The App Store container sent a different app, so it was deleted.",
     "account_data_found": "The decrypted app didn't pass the safety check, so it was deleted.",
     "bad_file": "The file from the App Store container isn't a valid .ipa, so it was deleted.",
     "no_space": "There isn't enough free space on the server.",
     "timeout": "It took too long, so it was stopped. Try again.",
-    "cancelled": "Cancelled.",
     "failed": "Something went wrong. Use Upload .ipa for now.",
 }
 
@@ -69,8 +68,7 @@ UNLOCK_MESSAGES = {
 UNLOCK_FAILED = ("Couldn't unlock it from here. Update both containers, or open the App Store container's "
                  "Console and run: appstore unlock")
 
-_job: dict | None = None
-_task: asyncio.Task | None = None
+_one = asyncio.Lock()
 
 
 class AppStoreError(Exception):
@@ -121,16 +119,12 @@ async def _call(client: httpx.AsyncClient, method: str, path: str, **kw) -> dict
 
 
 async def status() -> dict:
-    running = None
-    if _job and _job["state"] not in ("ready", "failed"):
-        running = {k: _job[k] for k in ("id", "bundle_id", "state")}
     try:
         async with _client() as client:
             state = str((await _call(client, "GET", "/status")).get("state"))
     except AppStoreError as e:
-        return {"state": "unreachable", "message": str(e), "running": running}
-    return {"state": state, "message": "" if state == "ready" else MESSAGES.get(state, MESSAGES["failed"]),
-            "running": running}
+        return {"state": "unreachable", "message": str(e)}
+    return {"state": state, "message": "" if state == "ready" else MESSAGES.get(state, MESSAGES["failed"])}
 
 
 async def unlock(passphrase: str) -> None:
@@ -162,44 +156,29 @@ async def versions(bundle: str, before: str | None) -> dict:
         raise AppStoreError("failed") from None
 
 
-# ---------------- one fetch ----------------
+# ---------------- what a build asks for ----------------
 
-def view(job: dict) -> dict:
-    return {k: job[k] for k in ("id", "bundle_id", "state", "error", "url", "version")}
-
-
-def find(job_id: str) -> dict | None:
-    return _job if _job and secrets.compare_digest(_job["id"].encode(), job_id.encode()) else None
+def wanted(inputs: dict) -> bool:
+    """Whether these build inputs ask for anything from the App Store."""
+    return any(str(v).strip().startswith("appstore:") for v in inputs.values())
 
 
-def start(bundle: str, version_id: str | None, acquire: bool, base: str) -> dict:
-    global _job, _task
-    if _task and not _task.done():
-        raise AppStoreError("busy")
-    _job = {"id": secrets.token_hex(12), "bundle_id": bundle, "state": "waiting", "error": None,
-            "url": None, "version": "", "stop": False}
-    _task = asyncio.create_task(_run(_job, version_id, acquire, base))
-    return _job
-
-
-async def cancel(job_id: str) -> bool:
-    job = find(job_id)
-    if not job:
-        return False
-    job["stop"] = True
-    if _task and not _task.done():
-        await asyncio.wait([_task], timeout=10)
-    return True
-
-
-async def shutdown() -> None:
-    """Sidestash is stopping: tell the companion to drop what it's doing for us."""
-    if _job:
-        await cancel(_job["id"])
+def chosen(inputs: dict) -> dict[str, str | None]:
+    """The inputs that ask for an App Store app, with the version ID (None: the latest)."""
+    out = {}
+    for name, value in inputs.items():
+        if wanted({name: value}):
+            m = CHOICE.fullmatch(str(value).strip())
+            if not m:
+                raise AppStoreError("bad_version", "That App Store version doesn't look right. Choose it again.")
+            out[name] = m.group(1)
+    return out
 
 
 def cleanup() -> None:
-    """Files left by a fetch that a restart cut off."""
+    """At startup: files left by a fetch that a restart cut off."""
+    global _one
+    _one = asyncio.Lock()
     for f in TMP_DIR.glob("appstore-*.part"):
         try:
             f.unlink(missing_ok=True)
@@ -207,21 +186,20 @@ def cleanup() -> None:
             log.warning("couldn't delete a leftover download (%s)", type(e).__name__)
 
 
-def _check_stop(job: dict, deadline: float) -> None:
-    if job["stop"]:
-        raise AppStoreError("cancelled")
-    if time.monotonic() > deadline:
-        raise AppStoreError("timeout")
-
-
-async def _ask(client, job, version_id, acquire, deadline) -> str:
+async def _ask(client, bundle, version_id, acquire) -> str:
     """Start the companion's job and return its ID."""
-    body = {"bundle_id": job["bundle_id"], "version_id": version_id, "acquire": acquire}
+    body = {"bundle_id": bundle, "version_id": version_id, "acquire": acquire}
     for attempt in range(BUSY_TRIES):
-        _check_stop(job, deadline)
+        asking = asyncio.ensure_future(_call(client, "POST", "/fetch", json=body))
         try:
-            remote = str((await _call(client, "POST", "/fetch", json=body)).get("id"))
+            remote = str((await asyncio.shield(asking)).get("id"))
             break
+        except asyncio.CancelledError:      # wait for its answer, or the job would run on unknown to anyone
+            try:
+                await _call(client, "DELETE", f"/jobs/{(await asking).get('id')}")
+            except AppStoreError:
+                pass
+            raise
         except AppStoreError as e:
             if e.code != "busy" or attempt == BUSY_TRIES - 1:
                 raise
@@ -231,10 +209,9 @@ async def _ask(client, job, version_id, acquire, deadline) -> str:
     return remote
 
 
-async def _wait(client, job, remote, deadline) -> None:
+async def _wait(client, remote) -> None:
     lost = 0
     while True:
-        _check_stop(job, deadline)
         try:
             r = await _call(client, "GET", f"/jobs/{remote}")
             lost = 0
@@ -245,25 +222,21 @@ async def _wait(client, job, remote, deadline) -> None:
                 continue
             # a job the companion no longer knows is a 404 with no error of its own
             raise AppStoreError("lost") if e.code == "failed" else e
-        state = r.get("state")
-        if state == "ready":
+        if r.get("state") == "ready":
             return
-        if state == "failed":
+        if r.get("state") == "failed":
             error = r.get("error") or {}
             raise AppStoreError(str(error.get("code", "failed"))[:40],
                                 str(error.get("message", ""))[:300].replace(TOKEN, "…"))
-        if state in ("downloading", "decrypting", "checking"):
-            job["state"] = state
         await asyncio.sleep(PAUSE)
 
 
-async def _take(client, job, remote, tmp: Path, deadline) -> None:
+async def _take(client, remote, tmp: Path) -> None:
     async with client.stream("GET", f"/jobs/{remote}/ipa") as r:
         if r.status_code != 200:
             raise AppStoreError("lost")
         with open(tmp, "wb") as f:
             async for chunk in r.aiter_bytes(1 << 20):
-                _check_stop(job, deadline)
                 f.write(chunk)
 
 
@@ -316,37 +289,47 @@ def verify(path: Path, bundle: str) -> dict:
     return meta
 
 
-async def _run(job: dict, version_id: str | None, acquire: bool, base: str) -> None:
-    tmp = TMP_DIR / f"appstore-{job['id']}.part"
-    deadline = time.monotonic() + LIMIT
-    try:
-        async with _client() as client:
-            remote = await _ask(client, job, version_id, acquire, deadline)
-            try:
-                await _wait(client, job, remote, deadline)
-                job["state"] = "checking"
-                await _take(client, job, remote, tmp, deadline)
-            finally:
+async def fetch(bundle: str, version_id: str | None, acquire: bool, base: str,
+                resume: str | None = None, started=lambda remote: None) -> tuple[str, str]:
+    """Get one app. Returns its private link and version. Cancelling this also stops the companion.
+    started is told the companion's job ID; resume picks that job up again after a crash."""
+    async with _one:
+        tmp = TMP_DIR / f"appstore-{secrets.token_hex(12)}.part"
+        try:
+            async with asyncio.timeout(LIMIT), _client() as client:
+                remote = resume
                 try:
-                    await _call(client, "DELETE", f"/jobs/{remote}")
-                except AppStoreError:
-                    pass          # it expires there on its own
-        meta = await asyncio.to_thread(verify, tmp, job["bundle_id"])
-        _check_stop(job, deadline)
-        uploads.prune()
-        u = uploads.add(tmp, f"{job['bundle_id']}_{meta['version']}.ipa", meta)
-        job.update(state="ready", url=uploads.link(base, u), version=meta["version"])
-    except AppStoreError as e:
-        _fail(job, e.code, str(e))
-    except httpx.HTTPError as e:
-        log.warning("App Store download failed (%s)", type(e).__name__)
-        _fail(job, "unreachable")
-    except Exception as e:
-        log.error("App Store fetch failed (%s)", type(e).__name__)
-        _fail(job, "no_space" if getattr(e, "errno", None) == errno.ENOSPC else "failed")
-    finally:
-        tmp.unlink(missing_ok=True)   # already moved away if it worked
-
-
-def _fail(job: dict, code: str, message: str = "") -> None:
-    job.update(state="failed", error={"code": code, "message": message or MESSAGES.get(code, MESSAGES["failed"])})
+                    if resume:
+                        try:
+                            await _wait(client, resume)
+                        except AppStoreError as e:
+                            if e.code != "lost":
+                                raise
+                            remote = None
+                    if not remote:
+                        remote = await _ask(client, bundle, version_id, acquire)
+                        started(remote)
+                        await _wait(client, remote)
+                    await _take(client, remote, tmp)
+                finally:
+                    if remote:
+                        try:
+                            await _call(client, "DELETE", f"/jobs/{remote}")
+                        except AppStoreError:
+                            pass          # it expires there on its own
+            meta = await asyncio.to_thread(verify, tmp, bundle)
+            uploads.prune()
+            u = uploads.add(tmp, f"{bundle}_{meta['version']}.ipa", meta, private=True)
+            return uploads.link(base, u), meta["version"]
+        except AppStoreError:
+            raise
+        except TimeoutError:
+            raise AppStoreError("timeout") from None
+        except httpx.HTTPError as e:
+            log.warning("App Store download failed (%s)", type(e).__name__)
+            raise AppStoreError("unreachable") from None
+        except Exception as e:
+            log.error("App Store fetch failed (%s)", type(e).__name__)
+            raise AppStoreError("no_space" if getattr(e, "errno", None) == errno.ENOSPC else "failed") from None
+        finally:
+            tmp.unlink(missing_ok=True)   # already moved away if it worked

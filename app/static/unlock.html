@@ -95,7 +95,7 @@ a{color:var(--accent)}
       const s = await call("/api/appstore/status");
       if (mine !== latest) return;
       if (s.state === "locked") show("Unlock it to get apps from the App Store.", true);
-      else show(s.state === "ready" ? "It's unlocked. You can close this page." : s.message, false);
+      else show(s.state === "ready" ? "It's unlocked." : s.message, false);
     } catch (e) { if (mine === latest) show(e.message, false) }
   }
   form.addEventListener("submit", async e => {
@@ -109,7 +109,8 @@ a{color:var(--accent)}
     field.value = "";
     button.disabled = false; button.textContent = "Unlock";
     if (error) { fail(error); return field.focus() }
-    check();
+    show("Unlocked.", false);
+    location.replace("/admin");     // it opens where you left it, and a waiting update carries on
   });
   window.addEventListener("focus", () => { if (!button.disabled) check() });   // it locks itself after a while
   check();

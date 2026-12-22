@@ -59,7 +59,7 @@ async def lifespan(_app):
     yield
     for t in tasks:
         t.cancel()
-    await appstore.shutdown()
+    await builds.shutdown()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -355,9 +355,21 @@ def logout(request: Request):
     return r
 
 
+def _public(build: dict) -> dict:
+    return {k: v for k, v in build.items() if k != "links"}
+
+
+def _shareable() -> dict:
+    """The data without the links of apps from the App Store: those are only for the build that asked."""
+    data = store.snapshot()
+    data["builds"] = [_public(b) for b in data["builds"]]
+    data["uploads"] = [u for u in data.get("uploads", []) if not u.get("private")]
+    return data
+
+
 @app.get("/api/state", dependencies=[admin])
 def state(request: Request):
-    data = store.snapshot()
+    data = _shareable()
     base = base_url(request)
     data["public_url"] = base
     data["github_ready"] = bool(builds.GITHUB_TOKEN)
@@ -372,7 +384,7 @@ def state(request: Request):
             upstream.mark_newer(rel, a["bundleIdentifier"])
         if a.get("upstream"):
             a["upstream"]["fork"] = upstream.current_fork(a)
-    for u in data.get("uploads", []):
+    for u in data["uploads"]:
         u["url"] = uploads.link(base, u)
     return data
 
@@ -451,36 +463,7 @@ async def appstore_versions(app_id: str, before: str | None = None):
     try:
         return await appstore.versions(bundle, before)
     except appstore.AppStoreError as e:
-        raise HTTPException(502, str(e))   # never 401: the dashboard would sign you out
-
-
-@app.post("/api/appstore/fetch", status_code=202, dependencies=[dashboard])
-async def appstore_fetch(request: Request):
-    body = await request.json()
-    bundle = _appstore_bundle(body.get("app_id"))
-    version = body.get("version_id") or None
-    if version is not None and not (isinstance(version, str) and appstore.VERSION.fullmatch(version)):
-        raise HTTPException(400, "Invalid version.")
-    try:
-        job = appstore.start(bundle, version, body.get("acquire") is True, base_url(request))
-    except appstore.AppStoreError as e:
-        raise HTTPException(409, str(e))
-    return appstore.view(job)
-
-
-@app.get("/api/appstore/jobs/{job_id}", dependencies=[dashboard])
-async def appstore_job(job_id: str):
-    job = appstore.find(job_id)
-    if not job:
-        raise HTTPException(404, "Sidestash restarted or dropped this download. Try again.")
-    return appstore.view(job)
-
-
-@app.delete("/api/appstore/jobs/{job_id}", dependencies=[dashboard])
-async def appstore_cancel(job_id: str):
-    if not await appstore.cancel(job_id):
-        raise HTTPException(404)
-    return {"ok": True}
+        raise HTTPException(409 if e.code == "locked" else 502, str(e))   # never 401: the dashboard would sign you out
 
 
 @app.put("/api/source", dependencies=[admin])
@@ -573,6 +556,8 @@ def delete_app(bundle_id: str, versions: bool = False):
     folder = (IPA_DIR / slug(bundle_id)).resolve()
     if folder.is_relative_to(IPA_DIR.resolve()) and folder.is_dir() and not any(folder.iterdir()):
         folder.rmdir()
+    uploads.remove_linked(link for b in store.data["builds"] if b["bundleIdentifier"] == bundle_id
+                          for link in (b.get("links") or {}).values())
     store.data["builds"] = [b for b in store.data["builds"] if b["bundleIdentifier"] != bundle_id]
     for m in (store.data["apps"][bundle_id].get("screenshot_mirrors") or {}).values():
         (ICON_DIR / m["path"].rsplit("/", 1)[-1]).unlink(missing_ok=True)
@@ -718,7 +703,7 @@ def backup():
     stamp = time.strftime("%Y-%m-%d")
     out = TMP_DIR / f"backup-{new_id()}.zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("db.json", json.dumps(store.snapshot(), indent=2))
+        z.writestr("db.json", json.dumps(_shareable(), indent=2))
         for f in sorted(ICON_DIR.iterdir()):
             if f.is_file():
                 z.write(f, f"icons/{f.name}")
@@ -791,19 +776,28 @@ async def load_workflow(bundle_id: str):
     return cfg["schema"]
 
 
+def _check_apple_use(request: Request, inputs: dict) -> None:
+    """Building from the App Store acts on the Apple account, so the upload token isn't enough."""
+    if appstore.wanted(inputs):
+        require_dashboard(request)
+
+
 @app.post("/api/apps/{bundle_id}/build", dependencies=[admin])
 async def start_build(bundle_id: str, request: Request):
-    body = await request.json()
+    inputs = (await request.json()).get("inputs") or {}
+    _check_apple_use(request, inputs)
     try:
-        return await builds.start_build(bundle_id, body.get("inputs", {}))
+        return _public(await builds.start_build(bundle_id, inputs, base_url(request)))
     except builds.BuildError as e:
         raise HTTPException(400, str(e))
 
 
 @app.post("/api/builds/{build_id}/rerun", dependencies=[admin])
-async def rerun_build(build_id: str):
+async def rerun_build(build_id: str, request: Request, acquire: bool = False):
+    """acquire: the app isn't on the Apple account yet, and may be added if it's free."""
+    _check_apple_use(request, (store.find_build(build_id) or {}).get("inputs") or {})
     try:
-        return await builds.retry_build(build_id)
+        return _public(await builds.retry_build(build_id, base_url(request), acquire))
     except builds.BuildError as e:
         raise HTTPException(400, str(e))
 
@@ -811,7 +805,7 @@ async def rerun_build(build_id: str):
 @app.post("/api/builds/{build_id}/cancel", dependencies=[admin])
 async def cancel_build(build_id: str):
     try:
-        return await builds.cancel_build(build_id)
+        return _public(await builds.cancel_build(build_id))
     except builds.BuildError as e:
         raise HTTPException(400, str(e))
 
@@ -825,9 +819,11 @@ async def retry_watch(build_id: str):
         raise HTTPException(400, "This build was already published. Its GitHub artifacts may have been removed.")
     if b["status"] == "importing":
         raise HTTPException(400, "This build is already being published.")
+    if b.get("pending"):
+        raise HTTPException(400, "This build never reached GitHub. Use Try again.")
     b.update(status="queued" if not b["run_id"] else "in_progress", error=None)
     if b["run_id"]:
-        b["started"] = now_iso()  # restart the 3-hour watch window
+        b["dispatched"] = now_iso()  # restart the 3-hour watch window
     store.save()
     builds.watch(b)
-    return b
+    return _public(b)

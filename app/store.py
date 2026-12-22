@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -103,6 +104,11 @@ class Store:
         """Bring data saved by older versions up to date. Runs at startup."""
         self.data.setdefault("news", [])
         changed = self._adopt_build_defaults()
+        for u in self.data.get("uploads", []):
+            if "private" not in u:     # before the mark existed: apps from the App Store were named like this
+                name = f"{u.get('bundleIdentifier')}_{u.get('version')}.ipa"
+                u["private"] = u.get("filename") == re.sub(r"[^A-Za-z0-9._-]", "_", name)
+                changed = True
         # Older builds copied the App Store description into the app. Clear any
         # that are still verbatim copies so the tweak description is used.
         for app in self.data["apps"].values():
