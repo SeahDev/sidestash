@@ -1191,8 +1191,8 @@ function draw(key){
 }
 function openPicker(key){
   const [appId, input] = key.split("|");
-  pickers[key] = Object.assign(pickers[key] || {appId, input, version:"", acquire:false, filled:""},
-    {open:true, job:null, status:null, pages:new Map(), before:"", next:null, loading:false, listError:"", error:""});
+  pickers[key] = Object.assign(pickers[key] || {appId, input, filled:""},
+    {open:true, version:"", acquire:false, job:null, status:null, pages:new Map(), before:"", next:null, loading:false, listError:"", error:""});
   draw(key);
   checkStatus(key);
 }
@@ -1229,10 +1229,11 @@ async function getApp(key){
   const p = pickers[key];
   clearTimeout(p.listTimer);
   const asked = {state:"waiting"};   // shown until the server answers
-  Object.assign(p, {error:"", loading:false, job:asked});
+  const acquire = p.acquire;         // the tick counts for one try
+  Object.assign(p, {error:"", loading:false, job:asked, acquire:false});
   draw(key);
   try{
-    const job = await api("/api/appstore/fetch", {method:"POST", body: JSON.stringify({app_id: p.appId, version_id: p.version || null, acquire: p.acquire})});
+    const job = await api("/api/appstore/fetch", {method:"POST", body: JSON.stringify({app_id: p.appId, version_id: p.version || null, acquire})});
     if(p.job!==asked) return api(`/api/appstore/jobs/${job.id}`, {method:"DELETE"}).catch(()=>{});   // cancelled meanwhile
     p.job = job;
   }catch(e){ if(p.job!==asked) return; p.job = null; p.error = e.message; draw(key); return checkStatus(key) }

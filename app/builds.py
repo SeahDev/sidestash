@@ -19,6 +19,7 @@ API = "https://api.github.com"
 POLL_SECONDS = 30
 TIMEOUT = dt.timedelta(hours=3)
 MAX_MISSES = 10  # failed polls in a row (about 5 minutes) before a build is marked failed
+PLAIN_FILES = {".txt", ".log", ".md", ".json", ".xml", ".html", ".plist", ".yml", ".yaml", ".csv", ".sha256"}
 _tasks: dict[str, asyncio.Task] = {}
 
 
@@ -105,7 +106,8 @@ async def start_build(bundle_id: str, inputs: dict) -> dict:
         "id": new_id(), "bundleIdentifier": bundle_id, "fork": fork, "workflow": wf,
         "status": "queued", "conclusion": None, "run_id": run_id, "run_url": run_url,
         "started": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "updated": now_iso(), "after_run_id": after_run_id,
-        "imported": [], "error": None, "inputs": clean_inputs,
+        # only a run GitHub named is certainly ours; _find_run's match is a good guess
+        "run_confirmed": bool(run_id), "imported": [], "error": None, "inputs": clean_inputs,
     }
     store.data["builds"].insert(0, build)
     del store.data["builds"][30:]
@@ -258,6 +260,10 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
         try:
             found, names = await asyncio.to_thread(_extract_ipas, zpath, art["name"])
         except zipfile.BadZipFile:
+            # An unzipped upload keeps its file name, so a log.txt can be skipped. Anything
+            # else should have opened: stop here, with every artifact still on GitHub.
+            if Path(art["name"]).suffix.lower() not in PLAIN_FILES:
+                raise BuildError(f"The artifact '{art['name']}' is damaged or didn't download fully. Try the import again.")
             found, names = [], [f"{art['name']} (not a zip file)"]
         finally:
             zpath.unlink(missing_ok=True)
@@ -273,6 +279,9 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
     uploads.remove_linked((build.get("inputs") or {}).values())
     # Save publication before removing any of the files needed to retry it.
     _set(build, status="done", imported=imported, cleanup_error=None)
+    if not build.get("run_confirmed"):
+        _set(build, cleanup_error="GitHub didn't confirm which run was this build's, so its files were left there. They expire on their own.")
+        return
     cleanup_failed = False
     for art in artifacts:
         try:
@@ -297,33 +306,40 @@ def _ipa_name(name: str) -> str:
 
 def _copy_member(z: zipfile.ZipFile, name: str) -> Path:
     target = TMP_DIR / f"{new_id()}.ipa"
-    with z.open(name) as src, open(target, "wb") as dst:
-        while chunk := src.read(1 << 20):
-            dst.write(chunk)
+    try:
+        with z.open(name) as src, open(target, "wb") as dst:
+            while chunk := src.read(1 << 20):
+                dst.write(chunk)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
     return target
 
 
 def _extract_ipas(zpath: Path, artifact_name: str, depth: int = 0) -> tuple[list[tuple[Path, str]], list[str]]:
     """Find IPAs in a downloaded artifact. Returns (ipas, names of everything inside)."""
     out = []
-    with zipfile.ZipFile(zpath) as z:
-        names = [n for n in z.namelist() if not n.endswith("/")]
-        # upload-artifact with `archive: false` serves the file itself, and an IPA is a zip.
-        if any(INFO_RE.match(n) for n in names):
-            target = TMP_DIR / f"{new_id()}.ipa"
-            shutil.copyfile(zpath, target)
-            return [(target, _ipa_name(artifact_name))], [artifact_name]
-        for name in names:
-            low = name.lower()
-            if low.endswith((".ipa", ".tipa")):
-                out.append((_copy_member(z, name), _ipa_name(name)))
-            elif low.endswith(".zip") and depth == 0:
-                inner = _copy_member(z, name)
-                try:
-                    found, _ = _extract_ipas(inner, name, depth + 1)
-                    out += found
-                except zipfile.BadZipFile:
-                    pass
-                finally:
-                    inner.unlink(missing_ok=True)
+    try:
+        with zipfile.ZipFile(zpath) as z:
+            names = [n for n in z.namelist() if not n.endswith("/")]
+            # upload-artifact with `archive: false` serves the file itself, and an IPA is a zip.
+            if any(INFO_RE.match(n) for n in names):
+                target = TMP_DIR / f"{new_id()}.ipa"
+                shutil.copyfile(zpath, target)
+                return [(target, _ipa_name(artifact_name))], [artifact_name]
+            for name in names:
+                low = name.lower()
+                if low.endswith((".ipa", ".tipa")):
+                    out.append((_copy_member(z, name), _ipa_name(name)))
+                elif low.endswith(".zip") and depth == 0:
+                    inner = _copy_member(z, name)
+                    try:
+                        found, _ = _extract_ipas(inner, name, depth + 1)
+                        out += found
+                    finally:
+                        inner.unlink(missing_ok=True)
+    except BaseException:
+        for path, _ in out:
+            path.unlink(missing_ok=True)
+        raise
     return out, [Path(n).name for n in names]

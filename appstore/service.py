@@ -43,16 +43,17 @@ def mac() -> str:
 class Service:
     def __init__(self, data: Path, run: Path):
         self.data, self.run, self.work = data, run, data / "work"
-        self.home, self.login_home = run / "vault", run / "login"
-        for d in (self.work, self.home, self.login_home):
+        self.home, self.login_home, self.backup = run / "vault", run / "login", run / "backup"
+        for d in (self.work, self.home, self.login_home, self.backup):
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
-        empty(self.work), empty(self.home), empty(self.login_home)
+            empty(d)
         (data / "vault.tmp").unlink(missing_ok=True)
         self.vault = Vault(data / "vault.enc", self.home)
         self.slot = threading.Lock()
         self.cancel = threading.Event()
         self.loading = None         # the bundle ID whose versions are being looked up
         self.job = None
+        self.job_lock = threading.RLock()   # held to replace, finish or clear the job
         self.ids: dict[str, tuple[float, list[str]]] = {}
         self.version_errors: dict[str, str] = {}
         self.names_path = data / "versions.json"
@@ -109,9 +110,7 @@ class Service:
         self._take()
         try:
             self._only_memory()
-            self.vault.create(passphrase)
-            write_private(self.home / "keyring-pass", secrets.token_hex(32).encode())
-            self.vault.save()
+            self.vault.create(passphrase, {"keyring-pass": secrets.token_hex(32).encode()})
         finally:
             self.slot.release()
 
@@ -213,8 +212,10 @@ class Service:
                 return "This isn't the account your UnfairPlay file was made with. Import one made with this account."
             return ""
         finally:
-            empty(self.login_home)
-            self.slot.release()
+            try:
+                empty(self.login_home)
+            finally:
+                self.slot.release()
 
     # ---------------- the App Store ----------------
 
@@ -224,13 +225,30 @@ class Service:
             raise ToolError("locked" if state in ("no_vault", "locked") else state)
 
     def _ipatool(self, args: list[str], timeout: float) -> dict:
+        """ipatool may refresh the session as it runs. A refresh is only kept if the command
+        worked and left a whole session; otherwise the one from before is put back."""
+        live, old = self.home / ".ipatool", self.backup / ".ipatool"
+        empty(self.backup)
+        shutil.copytree(live, old)
         try:
-            return tools.ipatool(args, self.home, timeout, self.cancel)
-        finally:
-            try:
-                self.vault.save()   # ipatool may have refreshed the session
-            except (OSError, VaultError) as e:
-                log.warning("couldn't save the refreshed session (%s)", type(e).__name__)
+            result = tools.ipatool(args, self.home, timeout, self.cancel)
+            if not self._whole(live, old):
+                raise ToolError("failed")
+        except BaseException:
+            shutil.rmtree(live, ignore_errors=True)
+            old.replace(live)
+            raise
+        empty(self.backup)
+        try:
+            self.vault.save()
+        except (OSError, VaultError) as e:
+            log.warning("couldn't save the refreshed session (%s)", type(e).__name__)
+        return result
+
+    @staticmethod
+    def _whole(live: Path, old: Path) -> bool:
+        size = lambda p: p.stat().st_size if p.is_file() else 0
+        return size(live / "account") > 0 and (size(live / "cookies") > 0 or not size(old / "cookies"))
 
     def versions(self, bundle: str, before: str | None) -> dict:
         """What's known so far of one page, newest first. Looks up the rest in the background."""
@@ -246,7 +264,12 @@ class Service:
         if missing and self.loading != bundle:
             self._take()
             self.loading = bundle
-            threading.Thread(target=self._load, args=(bundle, None if not fresh else page), daemon=True).start()
+            try:
+                threading.Thread(target=self._load, args=(bundle, None if not fresh else page), daemon=True).start()
+            except BaseException:
+                self.loading = None
+                self.slot.release()
+                raise
         return {"loading": missing, "versions": [{"id": i, **known[i]} for i in page if i in known],
                 "next": page[-1] if page and start + PAGE < len(ids) else None}
 
@@ -292,7 +315,11 @@ class Service:
             job = {"id": secrets.token_hex(12), "bundle_id": bundle, "version": "", "state": "downloading", "error": None}
             (self.work / job["id"]).mkdir(mode=0o700)
             self.job = job
-            threading.Thread(target=self._fetch, args=(job, version, acquire), daemon=True).start()
+            try:
+                threading.Thread(target=self._fetch, args=(job, version, acquire), daemon=True).start()
+            except BaseException:
+                self._drop_job()
+                raise
         except BaseException:
             self.slot.release()
             raise
@@ -317,8 +344,7 @@ class Service:
             tools.decrypt(src, out, self.home, self.cancel)
             job["state"] = "checking"
             check(out, account_values(src))
-            if self.cancel.is_set():
-                raise ToolError("cancelled")
+            src.unlink()
         except ToolError as e:
             code = e.code
         except CheckError as e:
@@ -328,13 +354,17 @@ class Service:
             log.error("fetch failed (%s)", type(e).__name__)
             code = "no_space" if getattr(e, "errno", None) == 28 else "failed"
         finally:
-            src.unlink(missing_ok=True)
-            if code:
-                shutil.rmtree(folder, ignore_errors=True)
-                job.update(state="failed", error={"code": code, "message": MESSAGES[code]})
-            else:
-                job.update(state="ready", expires=time.monotonic() + KEEP)
-            self.slot.release()
+            try:
+                with self.job_lock:   # a cancel lands either before this or on a finished job
+                    if not code and self.cancel.is_set():
+                        code = "cancelled"
+                    if code:
+                        shutil.rmtree(folder, ignore_errors=True)
+                        job.update(state="failed", error={"code": code, "message": MESSAGES[code]})
+                    else:
+                        job.update(state="ready", expires=time.monotonic() + KEEP)
+            finally:
+                self.slot.release()
 
     def find(self, job_id: str) -> dict | None:
         job = self.job
@@ -345,20 +375,25 @@ class Service:
         return self.work / job["id"] / "app.ipa" if job and job["state"] == "ready" else None
 
     def remove(self, job_id: str) -> bool:
-        job = self.find(job_id)
-        if not job:
-            return False
-        if job["state"] in ("ready", "failed"):
-            self._drop_job()
-        else:
-            self.cancel.set()
-        return True
+        with self.job_lock:
+            job = self.find(job_id)
+            if not job:
+                return False
+            if job["state"] in ("ready", "failed"):
+                self._drop_job()
+            else:
+                self.cancel.set()
+            return True
 
     def _drop_job(self) -> None:
-        self.job = None
-        empty(self.work)
+        """Forget the current job and delete its folder, and only its folder."""
+        with self.job_lock:
+            job, self.job = self.job, None
+            if job:
+                shutil.rmtree(self.work / job["id"], ignore_errors=True)
 
     def expire(self) -> None:
-        job = self.job
-        if job and job["state"] == "ready" and time.monotonic() > job["expires"]:
-            self._drop_job()
+        with self.job_lock:
+            job = self.job
+            if job and job["state"] == "ready" and time.monotonic() > job["expires"]:
+                self._drop_job()

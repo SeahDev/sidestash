@@ -11,13 +11,24 @@ class CheckError(Exception):
     pass
 
 
+class _Once(dict):
+    """A plist may repeat a key, and a plain dict would hide all but the last one."""
+
+    def __setitem__(self, key, value):
+        if key in self:
+            raise CheckError("repeated metadata entry")
+        super().__setitem__(key, value)
+
+
 def _walk(value, key=""):
+    """Every value with the key it sits under, list items included."""
     if isinstance(value, dict):
         for k, v in value.items():
-            yield from _walk(v, str(k))
             yield str(k), v
+            yield from _walk(v, str(k))
     elif isinstance(value, list):
         for v in value:
+            yield key, v
             yield from _walk(v, key)
 
 
@@ -27,10 +38,12 @@ def _is_account_key(key: str) -> bool:
 
 
 def _metadata(z: zipfile.ZipFile):
-    for n in z.namelist():
-        if n.rsplit("/", 1)[-1] == "iTunesMetadata.plist":
+    for info in z.infolist():   # not by name: a zip can hold two files of one name
+        if info.filename.lower().rsplit("/", 1)[-1] == "itunesmetadata.plist":
             try:
-                yield plistlib.loads(z.read(n))
+                yield plistlib.loads(z.read(info), dict_type=_Once)
+            except CheckError:
+                raise
             except Exception:
                 raise CheckError("unreadable metadata") from None
 
@@ -44,6 +57,13 @@ def account_values(path) -> set[bytes]:
                 if _is_account_key(k) and isinstance(v, (str, int)) and not isinstance(v, bool) and len(str(v)) >= 5:
                     out.add(str(v).lower().encode())
     return out
+
+
+def _patterns(account: set[bytes]) -> list[bytes]:
+    """What to look for anywhere in the app: emails and long IDs, as plain text and UTF-16.
+    Shorter IDs would turn up by chance, so those are only compared with metadata values."""
+    found = [a for a in account if b"@" in a or (len(a) >= 9 and a.lstrip(b"+").isdigit())]
+    return [a.decode().encode(enc) for a in found for enc in ("utf-8", "utf-16-le", "utf-16-be")]
 
 
 def _encrypted(f, base: int) -> bool:
@@ -86,16 +106,26 @@ def _member_encrypted(z: zipfile.ZipFile, info: zipfile.ZipInfo) -> bool:
 
 def check(path, account: set[bytes]) -> None:
     """Raise CheckError unless the IPA is fully decrypted and free of account data."""
-    emails = [a for a in account if b"@" in a]
-    keep = max((len(e) for e in emails), default=1) - 1
+    patterns = _patterns(account)
+    keep = max((len(p) for p in patterns), default=1) - 1
+
+    def leaks(data: bytes) -> bool:
+        data = data.lower()
+        return any(p in data for p in patterns)
+
     try:
         with zipfile.ZipFile(path) as z:
             for info in z.infolist():
                 if "sc_info" in info.filename.lower().split("/"):
                     raise CheckError("license files left")
+                if leaks(info.filename.encode() + b"\0" + info.comment + b"\0" + info.extra):
+                    raise CheckError("account data left")
+            if leaks(z.comment):
+                raise CheckError("account data left")
             for m in _metadata(z):
                 for k, v in _walk(m):
-                    if _is_account_key(k) or str(v).lower().encode() in account:
+                    raw = v if isinstance(v, bytes) else str(v).encode()
+                    if _is_account_key(k) or raw.lower() in account or leaks(raw):
                         raise CheckError("account fields left")
             for info in z.infolist():
                 if info.is_dir():
@@ -105,9 +135,9 @@ def check(path, account: set[bytes]) -> None:
                 tail = b""
                 with z.open(info) as f:   # reading to the end also checks the CRC
                     while chunk := f.read(CHUNK):
-                        data = tail + chunk.lower()
-                        if any(e in data for e in emails):
-                            raise CheckError("account email left")
+                        data = tail + chunk
+                        if leaks(data):
+                            raise CheckError("account data left")
                         tail = data[-keep:] if keep else b""
     except (zipfile.BadZipFile, struct.error, EOFError, NotImplementedError):
         raise CheckError("damaged file") from None

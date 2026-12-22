@@ -17,6 +17,7 @@ from pathlib import Path
 IPATOOL = os.environ.get("IPATOOL", "/opt/tools/ipatool")
 UNFAIRPLAY = os.environ.get("UNFAIRPLAY", "/opt/tools/unfairplay")
 PROMPT = b"enter passphrase to unlock"
+LOGIN_LIMIT = 20 * 60       # an abandoned login would keep everything else waiting
 
 # Every failure becomes one of these. What the tools printed is never passed on.
 MESSAGES = {
@@ -130,6 +131,42 @@ def ipatool(args: list[str], home: Path, timeout: float, cancel: threading.Event
     raise ToolError(next((code for part, code in IPATOOL_ERRORS if part in text), "failed"))
 
 
+class _Screen:
+    """Passes ipatool's output on, minus the keyring prompt and its row of stars. The prompt
+    may arrive in pieces, so an ending that could be its start is held back."""
+
+    def __init__(self):
+        self.held, self.shown, self.hiding = b"", 0, False   # shown: how much of held is already on screen
+
+    def feed(self, data: bytes) -> tuple[bytes, int]:
+        """What to show now, and how many prompts to answer."""
+        self.held += data
+        out, answers = b"", 0
+        while True:
+            if self.hiding:
+                if b"\r\n" not in self.held:
+                    return out, answers
+                self.held, self.hiding = self.held.split(b"\r\n", 1)[1], False
+            if PROMPT not in self.held:
+                break
+            at = self.held.index(PROMPT)
+            out += self.held[self.shown:at]
+            self.held, self.shown, self.hiding = self.held[at:], 0, True
+            answers += 1
+        part = next((n for n in range(min(len(PROMPT) - 1, len(self.held)), 0, -1) if PROMPT.startswith(self.held[-n:])), 0)
+        end = len(self.held) - part
+        out += self.held[self.shown:end]
+        self.held, self.shown = self.held[end:], max(self.shown - end, 0)
+        return out, answers
+
+    def idle(self) -> bytes:
+        """Nothing more came, so show what was held back, but still remember it."""
+        if self.hiding:
+            return b""
+        out, self.shown = self.held[self.shown:], len(self.held)
+        return out
+
+
 def ipatool_login(home: Path) -> bool:
     """`ipatool auth login` on the user's own terminal. They type the Apple ID, password
     and code straight into it; only the keyring passphrase is answered for them."""
@@ -142,38 +179,54 @@ def ipatool_login(home: Path) -> bool:
             os.execve(IPATOOL, [IPATOOL, "auth", "login"], _env(home))
         finally:
             os._exit(127)
-    old = termios.tcgetattr(stdin)
-    held, hiding, fds = b"", False, [master, stdin]
+    old, screen, status = None, _Screen(), None
+    deadline = time.monotonic() + LOGIN_LIMIT
     try:
+        old = termios.tcgetattr(stdin)
         tty.setraw(stdin)
-        while True:
-            for fd in select.select(fds, [], [])[0]:
+        while time.monotonic() < deadline:
+            ready = select.select([master, stdin], [], [], 0.2)[0]
+            if not ready:
+                os.write(stdout, screen.idle())
+            if stdin in ready:
                 try:
-                    data = os.read(fd, 4096)
+                    typed = os.read(stdin, 4096)
+                except OSError:
+                    typed = b""
+                if not typed:   # the console window was closed
+                    return False
+                os.write(master, typed)
+            if master in ready:
+                try:
+                    data = os.read(master, 4096)
                 except OSError:
                     data = b""
-                if fd == stdin:
-                    if data:
-                        os.write(master, data)
-                    else:
-                        fds.remove(stdin)
-                    continue
                 if not data:
-                    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
-                held += data
-                if PROMPT in held and not hiding:
-                    os.write(stdout, held[:held.index(PROMPT)])
-                    os.write(master, passphrase + b"\r")
-                    held, hiding = held[held.index(PROMPT):], True
-                if hiding:   # don't show the prompt or its row of stars
-                    if b"\r\n" not in held:
-                        continue
-                    held, hiding = held.split(b"\r\n", 1)[1], False
-                os.write(stdout, held)
-                held = b""
+                    os.write(stdout, screen.idle())
+                    break
+                show, answers = screen.feed(data)
+                os.write(stdout, show)
+                os.write(master, (passphrase + b"\r") * answers)
+        end = min(deadline, time.monotonic() + 10)
+        while status is None and time.monotonic() < end:
+            done, code = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = code
+            else:
+                time.sleep(0.05)
+        return status is not None and os.waitstatus_to_exitcode(status) == 0
     finally:
-        termios.tcsetattr(stdin, termios.TCSADRAIN, old)
-        os.close(master)
+        try:
+            if status is None:
+                try:
+                    os.killpg(pid, signal.SIGKILL)   # it leads its own session
+                except (ProcessLookupError, PermissionError):
+                    pass
+                os.waitpid(pid, 0)
+            os.close(master)
+        finally:
+            if old:
+                termios.tcsetattr(stdin, termios.TCSADRAIN, old)
 
 
 def _unfairplay(args: list[str], home: Path, timeout: float, cancel=None) -> tuple[int, str, str]:

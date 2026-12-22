@@ -36,6 +36,7 @@ BUSY_TRIES = 10                  # the companion may still be letting go of the 
 LOST_TRIES = 15                  # polls in a row that may fail before giving up
 BUNDLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,154}")
 VERSION = re.compile(r"[0-9]{1,20}")
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
 ACCOUNT_KEYS = ("appleid", "username", "personid", "purchaserid", "dsid", "familyid", "accountinfo", "accountid")
 
 MESSAGES = {
@@ -180,7 +181,10 @@ async def shutdown() -> None:
 def cleanup() -> None:
     """Files left by a fetch that a restart cut off."""
     for f in TMP_DIR.glob("appstore-*.part"):
-        f.unlink(missing_ok=True)
+        try:
+            f.unlink(missing_ok=True)
+        except OSError as e:   # never worth keeping the source offline for
+            log.warning("couldn't delete a leftover download (%s)", type(e).__name__)
 
 
 def _check_stop(job: dict, deadline: float) -> None:
@@ -243,8 +247,23 @@ async def _take(client, job, remote, tmp: Path, deadline) -> None:
                 f.write(chunk)
 
 
+class _Once(dict):
+    """A plist may repeat a key, and a plain dict would hide all but the last one."""
+
+    def __setitem__(self, key, value):
+        if key in self:
+            raise AppStoreError("account_data_found")
+        super().__setitem__(key, value)
+
+
 def _account_keys(value):
-    if isinstance(value, dict):
+    """Account fields and email addresses. Only the companion knows the account itself, so
+    it's the one that looks for that exact email and ID everywhere in the app."""
+    if isinstance(value, (str, bytes)):
+        text = value.decode("latin-1") if isinstance(value, bytes) else value
+        if EMAIL.search(text.replace("\0", "")):
+            yield "email"
+    elif isinstance(value, dict):
         for k, v in value.items():
             key = str(k).lower().replace("-", "").replace("_", "")
             if key.endswith(ACCOUNT_KEYS):
@@ -262,11 +281,12 @@ def verify(path: Path, bundle: str) -> dict:
         if meta["bundleIdentifier"] != bundle:
             raise AppStoreError("wrong_app")
         with zipfile.ZipFile(path) as z:
-            for name in z.namelist():
-                parts = name.lower().split("/")
+            for info in z.infolist():
+                parts = info.filename.lower().split("/")
                 if "sc_info" in parts:
                     raise AppStoreError("account_data_found")
-                if parts[-1] == "itunesmetadata.plist" and any(_account_keys(plistlib.loads(z.read(name)))):
+                if parts[-1] == "itunesmetadata.plist" and any(
+                        _account_keys(plistlib.loads(z.read(info), dict_type=_Once))):
                     raise AppStoreError("account_data_found")
     except (AppStoreError, OSError):
         raise

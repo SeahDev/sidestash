@@ -26,6 +26,19 @@ from .source import CATEGORIES, app_category, build_playcover, build_source, cat
 from .store import DATA_DIR, ICON_DIR, IPA_DIR, TMP_DIR, new_id, now_iso, store
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)   # it logs whole URLs, and GitHub's download links are signed
+
+
+class HideUploadLinks(logging.Filter):
+    """Keep the secret part of an uploaded IPA's link out of the access log."""
+
+    def filter(self, record):
+        if isinstance(record.args, tuple):
+            record.args = tuple(re.sub(r"/base/[^/?\s]+", "/base/…", a) if isinstance(a, str) else a for a in record.args)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(HideUploadLinks())
 STATIC = Path(__file__).parent / "static"
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
@@ -150,6 +163,16 @@ def require_admin(request: Request):
 
 
 admin = Depends(require_admin)
+
+
+def require_dashboard(request: Request):
+    """For what acts on the Apple account: signed in, not just holding the upload token."""
+    require_admin(request)
+    if request.headers.get("authorization", "").startswith("Bearer ") and not _signed_in(request):
+        raise HTTPException(403, "The upload token can't be used for this. Sign in to the dashboard.")
+
+
+dashboard = Depends(require_dashboard)
 
 
 def base_url(request: Request) -> str:
@@ -382,14 +405,14 @@ def _appstore_bundle(app_id) -> str:
         raise HTTPException(400, str(e))
 
 
-@app.get("/api/appstore/status", dependencies=[admin])
+@app.get("/api/appstore/status", dependencies=[dashboard])
 async def appstore_status():
     if not appstore.configured():
         raise HTTPException(404)
     return await appstore.status()
 
 
-@app.get("/api/appstore/versions", dependencies=[admin])
+@app.get("/api/appstore/versions", dependencies=[dashboard])
 async def appstore_versions(app_id: str, before: str | None = None):
     bundle = _appstore_bundle(app_id)
     if before is not None and not appstore.VERSION.fullmatch(before):
@@ -400,7 +423,7 @@ async def appstore_versions(app_id: str, before: str | None = None):
         raise HTTPException(502, str(e))   # never 401: the dashboard would sign you out
 
 
-@app.post("/api/appstore/fetch", status_code=202, dependencies=[admin])
+@app.post("/api/appstore/fetch", status_code=202, dependencies=[dashboard])
 async def appstore_fetch(request: Request):
     body = await request.json()
     bundle = _appstore_bundle(body.get("app_id"))
@@ -414,7 +437,7 @@ async def appstore_fetch(request: Request):
     return appstore.view(job)
 
 
-@app.get("/api/appstore/jobs/{job_id}", dependencies=[admin])
+@app.get("/api/appstore/jobs/{job_id}", dependencies=[dashboard])
 async def appstore_job(job_id: str):
     job = appstore.find(job_id)
     if not job:
@@ -422,7 +445,7 @@ async def appstore_job(job_id: str):
     return appstore.view(job)
 
 
-@app.delete("/api/appstore/jobs/{job_id}", dependencies=[admin])
+@app.delete("/api/appstore/jobs/{job_id}", dependencies=[dashboard])
 async def appstore_cancel(job_id: str):
     if not await appstore.cancel(job_id):
         raise HTTPException(404)

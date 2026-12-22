@@ -27,6 +27,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 2g
+    memswap_limit: 2g      # same as mem_limit: no swap, so nothing unlocked is written to disk
     tmpfs:
       - /run/appstore:uid=99,gid=100,mode=0700,size=64m
       - /tmp:uid=99,gid=100,mode=0700,size=256m

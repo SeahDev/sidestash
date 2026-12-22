@@ -79,7 +79,8 @@ class Vault:
     def unlocked(self) -> bool:
         return self._key is not None
 
-    def create(self, passphrase: str) -> None:
+    def create(self, passphrase: str, files: dict[str, bytes]) -> None:
+        """Make the vault with these files already in it, so there's never a half-made one."""
         if self.exists:
             raise VaultError("There's already a vault. Use 'forget' first if you want to start again.")
         if len(passphrase) < MIN_PASSPHRASE:
@@ -88,6 +89,8 @@ class Vault:
         salt = os.urandom(SALT)
         self._key, self._salt = derive(passphrase, salt), salt
         try:
+            for name, data in files.items():
+                write_private(self.folder / name, data)
             self.save()
         except BaseException:
             self.lock()

@@ -1,7 +1,9 @@
 """Get from App Store on the Sidestash side, against the pretend container in fake_companion.py."""
 import atexit
+import base64
 import logging
 import os
+import plistlib
 import shutil
 import tempfile
 import time
@@ -36,7 +38,7 @@ class Records(logging.Handler):
 
 
 class AppStoreTests(unittest.TestCase):
-    AUTH = {"Authorization": "Bearer admin-token"}
+    AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:pw").decode(), "X-Sidestash": "1"}
     BUNDLE = "com.example.store"
 
     def setUp(self):
@@ -44,7 +46,8 @@ class AppStoreTests(unittest.TestCase):
         for target, name, value in (
             (appstore, "URL", "http://companion"), (appstore, "TOKEN", fake.TOKEN), (appstore, "PAUSE", 0.01),
             (appstore, "TRANSPORT", httpx.ASGITransport(self.fake)), (appstore, "_job", None),
-            (appstore, "_task", None), (main, "ADMIN_TOKEN", "admin-token"), (main, "PUBLIC_URL", ""),
+            (appstore, "_task", None), (main, "ADMIN_TOKEN", "admin-token"),
+            (main, "ADMIN_USER", "admin"), (main, "ADMIN_PASSWORD", "pw"), (main, "PUBLIC_URL", ""),
         ):
             p = patch.object(target, name, value)
             p.start()
@@ -205,6 +208,38 @@ class AppStoreTests(unittest.TestCase):
         with patch.object(appstore, "TOKEN", "wrong-" + fake.TOKEN):
             self.assertEqual(self.fetch()["error"]["code"], "token")
         self.assert_token_hidden()
+
+    def test_upload_token_cannot_use_the_apple_account(self):
+        script = TestClient(main.app, headers={"Authorization": "Bearer admin-token"})
+        self.assertEqual(script.get("/api/state").status_code, 200)
+        r = script.post("/api/appstore/fetch", json={"app_id": "com.example.tweak", "acquire": True})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(script.get("/api/appstore/status").status_code, 403)
+        self.assertEqual(self.fake.state.log, [])
+
+    def test_hidden_account_data_is_rejected(self):
+        path = store_mod.TMP_DIR / "meta.ipa"
+        self.addCleanup(path.unlink)
+        good = plistlib.dumps({"a": 1, "b": 2})
+        for meta in (good.replace(b"<key>b<", b"<key>a<"), plistlib.dumps({"x": ["me@example.com"]})):
+            path.write_bytes(fake.fake_ipa("a.b", "1", {"iTunesMetadata.plist": meta}))
+            with self.assertRaises(appstore.AppStoreError) as error:
+                appstore.verify(path, "a.b")
+            self.assertEqual(error.exception.code, "account_data_found")
+        path.write_bytes(fake.fake_ipa("a.b", "1", {"iTunesMetadata.plist": good}))
+        appstore.verify(path, "a.b")
+
+    def test_leftover_that_cannot_be_deleted_does_not_stop_startup(self):
+        (store_mod.TMP_DIR / "appstore-x.part").mkdir()
+        self.addCleanup((store_mod.TMP_DIR / "appstore-x.part").rmdir)
+        with TestClient(main.app) as started:
+            self.assertEqual(started.get("/source.json").status_code, 200)
+
+    def test_upload_links_stay_out_of_the_access_log(self):
+        logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "1.2.3.4", "GET", "/base/SECRETTOKEN/a.ipa", "1.1", 200)
+        self.assertNotIn("SECRETTOKEN", "".join(self.log.lines))
+        self.assertIn("a.ipa", "".join(self.log.lines))
+        self.assertGreaterEqual(logging.getLogger("httpx").level, logging.WARNING)
 
     def test_signed_out(self):
         signed_out = TestClient(main.app)

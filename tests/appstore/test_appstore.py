@@ -51,7 +51,7 @@ class Base(unittest.TestCase):
 class VaultTests(Base):
     def make(self):
         (self.run_dir / "v").mkdir(exist_ok=True)
-        v = Vault(self.data / "vault.enc", self.run_dir / "v"); v.create(PASS)
+        v = Vault(self.data / "vault.enc", self.run_dir / "v"); v.create(PASS, {})
         (v.folder / "a").mkdir(); (v.folder / "a/secret").write_text("hush-hush"); v.save()
         return v
 
@@ -70,7 +70,7 @@ class VaultTests(Base):
             v.path.write_bytes(bad)
             with self.assertRaises(VaultError): v.unlock(PASS)
             self.assertFalse(v.unlocked); self.assertEqual(v.path.read_bytes(), bad); self.assertEqual(list(v.folder.iterdir()), [])
-        with self.assertRaises(VaultError): v.create(PASS)
+        with self.assertRaises(VaultError): v.create(PASS, {})
 
     def test_interrupted_save_keeps_the_old_vault(self):
         v = self.make(); (v.folder / "a/secret").write_text("newer")
@@ -115,9 +115,33 @@ class CheckTests(Base):
             "sinf": {"Payload__A.app__SC_Info__A.sinf": b"x"}, "email across chunks": {"blob": edge},
             "thin": {"A": self.macho(1)}, "second slice": {"A": self.fat(self.macho(0), self.macho(1))},
             "key": meta({"DSPersonID": 1}), "nested key": meta({"x": [{"accountInfo": {"AppleID": "q"}}]}),
-            "value": meta({"odd": "me@example.com"}), "truncated": {"A": self.macho(1)[:40]},
+            "value": meta({"odd": "me@example.com"}), "id in a list": meta({"odd": [1, DSID]}), "id in text": {"blob": b"x%d" % DSID},
+            "utf-16": {"blob": "x Me@Example.com".encode("utf-16")}, "utf-16 id": {"blob": str(DSID).encode("utf-16-be")},
+            "repeated key": {"iTunesMetadata.plist": plistlib.dumps({"a": 1, "b": 2}).replace(b"<key>b<", b"<key>a<")},
+            "file name": {"me@example.com.txt": b""}, "data value": meta({"odd": b"me@example.com"}), "truncated": {"A": self.macho(1)[:40]},
         }.items():
-            with self.subTest(name), self.assertRaises(CheckError): check(self.ipa(**files), self.EMAIL)
+            with self.subTest(name), self.assertRaises(CheckError): check(self.ipa(**files), self.EMAIL | {str(DSID).encode()})
+
+    def test_two_files_of_one_name(self):
+        p = self.tmp / "x.ipa"
+        with zipfile.ZipFile(p, "w") as z, __import__("warnings").catch_warnings():
+            __import__("warnings").simplefilter("ignore")
+            for d in ({"DSPersonID": 1}, {"itemId": 5}): z.writestr("iTunesMetadata.plist", plistlib.dumps(d))
+        with self.assertRaises(CheckError): check(p, set())
+
+
+class ScreenTests(unittest.TestCase):
+    def test_prompt_in_pieces(self):
+        text = b"enter password: ***\r\n" + tools.PROMPT + b" x: ****\r\nINF done\r\n"
+        for size in range(1, len(text)):
+            for idle in (False, True):
+                s, out, answers = tools._Screen(), b"", 0
+                for i in range(0, len(text), size):
+                    show, n = s.feed(text[i:i + size]); out += show; answers += n
+                    if idle: out += s.idle()
+                self.assertEqual(answers, 1); self.assertNotIn(b"****", out); self.assertTrue(out.endswith(b"INF done\r\n"))
+                self.assertTrue(out.startswith(b"enter password: ***\r\n"))
+                if not idle: self.assertEqual(out, b"enter password: ***\r\nINF done\r\n")
 
 
 class ServiceTests(Base):
@@ -161,6 +185,48 @@ class ServiceTests(Base):
         self.assertIn("--purchase", seen); self.assertNotIn(secret, seen); self.assertNotIn("APPSTORE_TOKEN", seen)
         s.lock(); s.unlock(PASS); self.assertEqual((s.home / ".ipatool/account").read_text(), "refreshed")
         self.assertEqual(list(s.work.iterdir()), [])
+
+    def test_interrupted_refresh_keeps_the_old_session(self):
+        s = self.ready()
+        for error in (None, ToolError("cancelled")):
+            def broken(args, home, timeout, cancel):
+                (home / ".ipatool/account").write_text("")
+                if error: raise error
+                return {}
+            with mock.patch.object(tools, "ipatool", broken): self.finish(s, s.fetch("a.b", None, False))
+            self.assertEqual((s.home / ".ipatool/account").read_text(), "a")
+            self.assertEqual(s.vault.exists and list(s.backup.iterdir()), [])
+        s.lock(); s.unlock(PASS); self.assertEqual((s.home / ".ipatool/account").read_text(), "a")
+
+    def test_errors_never_keep_the_slot(self):
+        s = self.ready(); s.login_begin()
+        with mock.patch.object(service_mod, "empty", side_effect=OSError), self.assertRaises(OSError): s.login_end(False)
+        self.assertFalse(s.slot.locked())
+        with mock.patch.object(service_mod.threading.Thread, "start", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError): s.versions("a.b", None)
+            self.assertFalse(s.slot.locked()); self.assertIsNone(s.loading)
+            with self.assertRaises(RuntimeError): s.fetch("a.b", None, False)
+            self.assertFalse(s.slot.locked()); self.assertIsNone(s.job)
+        with mock.patch.object(service_mod.shutil, "rmtree", side_effect=OSError), mock.patch.object(tools, "ipatool", side_effect=ToolError("failed")):
+            hook, threading.excepthook = threading.excepthook, lambda a: None
+            try:
+                s.fetch("a.b", None, False)
+                for _ in range(50):
+                    if not s.slot.locked(): break
+                    time.sleep(0.05)
+            finally: threading.excepthook = hook
+        self.assertFalse(s.slot.locked())
+
+    def test_old_cleanup_leaves_a_newer_job_alone(self):
+        s = self.ready(); old = self.finish(s, s.fetch("a.b", None, False)); new = self.finish(s, s.fetch("a.b", None, False))
+        self.assertFalse(s.remove(old["id"])); s.expire()
+        self.assertTrue(s.file(new["id"]).is_file()); (s.work / "other").mkdir(); s.remove(new["id"])
+        self.assertEqual([p.name for p in s.work.iterdir()], ["other"])
+
+    def test_interrupted_setup_leaves_no_vault(self):
+        s = Service(self.data, self.run_dir)
+        with mock.patch.object(vault_mod, "write_private", side_effect=OSError), self.assertRaises(OSError): s.setup(PASS)
+        self.assertEqual(s.state(), "no_vault"); s.setup(PASS); s.lock(); s.unlock(PASS); self.assertTrue((s.home / "keyring-pass").exists())
 
     def test_failures_are_plain_and_leave_nothing(self):
         s = self.ready()

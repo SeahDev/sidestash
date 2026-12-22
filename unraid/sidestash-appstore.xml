@@ -19,7 +19,7 @@
   <WebUI/>
   <TemplateURL>https://raw.githubusercontent.com/SeahDev/sidestash/main/unraid/sidestash-appstore.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/SeahDev/sidestash/main/unraid/icon.png</Icon>
-  <ExtraParams>--mac-address=CHANGE-ME --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=2g --tmpfs=/run/appstore:uid=99,gid=100,mode=0700,size=64m --tmpfs=/tmp:uid=99,gid=100,mode=0700,size=256m</ExtraParams>
+  <ExtraParams>--mac-address=CHANGE-ME --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=2g --memory-swap=2g --tmpfs=/run/appstore:uid=99,gid=100,mode=0700,size=64m --tmpfs=/tmp:uid=99,gid=100,mode=0700,size=256m</ExtraParams>
   <PostArgs/>
   <CPUset/>
   <Requires>A Docker network named sidestash that the Sidestash container is also on. In Extra Parameters, replace CHANGE-ME with a made-up MAC address and keep the rest: they lock the container down.</Requires>

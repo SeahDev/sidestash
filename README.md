@@ -219,7 +219,9 @@ and builds keep working while it's locked, stopped or removed.
 | `appstore forget` | Deletes the vault, with the login and UnfairPlay file in it |
 
 **How the login is protected.** The password, session, cookies and UnfairPlay file are in one
-encrypted file, `vault.enc`. Unlocked, they exist only in memory. Sidestash can ask for a status, a
+encrypted file, `vault.enc`. Unlocked, they exist only in memory; `--memory-swap` in Extra Parameters
+keeps that memory from being swapped to disk (Docker's log warns if your system can't enforce it, in
+which case turn swap off on the server). Sidestash can ask for a status, a
 version list or an app, and never for the login. Your Apple ID is removed from each decrypted app,
 which is then checked and deleted if anything is left. What this can't stop: someone with root on
 the server while the vault is unlocked. The passphrase can't be recovered; if you lose it, run

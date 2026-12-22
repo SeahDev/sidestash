@@ -20,13 +20,14 @@ def setUpModule():
 class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.build = {
-            "id": "build-1", "fork": "owner/builds", "run_id": 42,
+            "id": "build-1", "fork": "owner/builds", "run_id": 42, "run_confirmed": True,
             "status": "in_progress", "started": builds.now_iso(),
         }
         self.events = []
         self.fail_import = False
         self.fail_delete = False
         self.missing = False
+        self.damaged = False
         self.run_path = "/repos/owner/builds/actions/runs/42"
         self.artifact_path = "/repos/owner/builds/actions/artifacts"
 
@@ -63,6 +64,8 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
             ]})
         self.assertIn(path, (f"{self.artifact_path}/1/zip", f"{self.artifact_path}/2/zip"))
         id_ = path.split("/")[-2]
+        if self.damaged and id_ == "2":
+            return httpx.Response(200, content=b"cut off")
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as z:
             z.writestr(f"{id_}.ipa", b"mock IPA")
@@ -96,6 +99,21 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events, ["import 1.ipa", "import 2.ipa"])
         self.assertEqual(self.build["status"], "failed")
         self.assertIn("second IPA", self.build["error"])
+
+    async def test_damaged_artifact_fails_the_import_and_deletes_nothing(self):
+        self.damaged = True
+        with self.assertLogs("builds", level="ERROR"):
+            await self.watch_build()
+        self.assertEqual(self.events, ["import 1.ipa"])
+        self.assertEqual(self.build["status"], "failed")
+        self.assertIn("app-b", self.build["error"])
+
+    async def test_guessed_run_is_published_but_never_cleaned_up(self):
+        self.build["run_confirmed"] = False
+        await self.watch_build()
+        self.assertEqual(self.events, ["import 1.ipa", "import 2.ipa"])
+        self.assertEqual(self.build["status"], "done")
+        self.assertIn("left there", self.build["cleanup_error"])
 
     async def test_delete_failure_keeps_build_published_and_cleanup_continues(self):
         self.fail_delete = True
