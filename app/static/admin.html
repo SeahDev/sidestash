@@ -940,7 +940,7 @@ function runsPanel(a){
       ${buildButtons(cur)}
     </div>
     ${older.length?`<div class="group-sub"><h4>Earlier builds</h4></div><ul class="history">${older.map(b=>{
-      const st = b.status==="done"?'<span class="status ok">Published</span>':b.status==="failed"?'<span class="status bad">Failed</span>':'<span class="status busy">Running</span>';
+      const st = b.status==="done"?'<span class="status ok">Published</span>':b.conclusion==="cancelled"?'<span class="muted">Cancelled</span>':b.status==="failed"?'<span class="status bad">Failed</span>':'<span class="status busy">Running</span>';
       return `<li><span class="num">${fmtDate(b.started)}</span><span>${st}${b.run_url?` · <a href="${esc(b.run_url)}" target="_blank" rel="noopener">Log</a>`:""}</span></li>`}).join("")}</ul>`:""}`;
 }
 
