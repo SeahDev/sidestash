@@ -699,10 +699,14 @@ async def cancel_build(build_id: str):
 
 
 @app.post("/api/builds/{build_id}/retry", dependencies=[admin])
-def retry_watch(build_id: str):
+async def retry_watch(build_id: str):
     b = store.find_build(build_id)
     if not b:
         raise HTTPException(404)
+    if b["status"] == "done":
+        raise HTTPException(400, "This build was already published. Its GitHub artifacts may have been removed.")
+    if b["status"] == "importing":
+        raise HTTPException(400, "This build is already being published.")
     b.update(status="queued" if not b["run_id"] else "in_progress", error=None)
     if b["run_id"]:
         b["started"] = now_iso()  # restart the 3-hour watch window

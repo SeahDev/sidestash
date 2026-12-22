@@ -229,17 +229,28 @@ async def _watch(build: dict):
 
 
 async def _import_artifacts(c: httpx.AsyncClient, build: dict):
-    r = await c.get(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}/artifacts")
-    r.raise_for_status()
-    artifacts = [a for a in r.json().get("artifacts", [])
-                 if not a.get("expired") and "deb" not in a["name"].lower()]
+    artifact_api = f"{API}/repos/{build['fork']}/actions/artifacts"
+    run_artifacts = f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}/artifacts"
+    artifacts = []
+    page = 1
+    while True:
+        r = await c.get(run_artifacts, params={"per_page": 100, "page": page})
+        r.raise_for_status()
+        artifacts.extend(a for a in r.json().get("artifacts", []) if not a.get("expired"))
+        if "next" not in r.links:
+            break
+        page += 1
     if not artifacts:
-        raise BuildError("The run succeeded but produced no IPA artifacts.")
+        raise BuildError("No artifacts are available for this run. They may have expired or been removed. Start a new build.")
 
     imported, seen = [], []
     for art in artifacts:
+        if "deb" in art["name"].lower():
+            continue
         zpath = TMP_DIR / f"artifact-{art['id']}.zip"
         async with c.stream("GET", art["archive_download_url"]) as resp:
+            if resp.status_code in (404, 410):
+                raise BuildError("An artifact is no longer available from GitHub. Start a new build.")
             resp.raise_for_status()
             with open(zpath, "wb") as f:
                 async for chunk in resp.aiter_bytes(1 << 20):
@@ -258,9 +269,21 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
     if not imported:
         listing = ", ".join(seen[:6]) + (" …" if len(seen) > 6 else "")
         raise BuildError(f"Artifacts downloaded, but none contained an .ipa. They held: {listing or 'nothing'}.")
-    _set(build, status="done", imported=imported)
     # The decrypted IPA it was built from isn't needed any more.
     uploads.remove_linked((build.get("inputs") or {}).values())
+    # Save publication before removing any of the files needed to retry it.
+    _set(build, status="done", imported=imported, cleanup_error=None)
+    cleanup_failed = False
+    for art in artifacts:
+        try:
+            response = await c.delete(f"{artifact_api}/{art['id']}")
+            response.raise_for_status()
+        except httpx.HTTPError as e:
+            reason = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else type(e).__name__
+            log.warning("build %s: could not delete GitHub artifact %s (%s)", build["id"], art["id"], reason)
+            cleanup_failed = True
+    if cleanup_failed:
+        _set(build, cleanup_error="Some build artifacts could not be removed from GitHub.")
 
 
 def _ipa_name(name: str) -> str:

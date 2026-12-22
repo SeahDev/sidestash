@@ -1,0 +1,2 @@
+- Run locally `./run-local.sh`
+- Run tests `uv run --python 3.12 --with-requirements requirements.txt python -m unittest discover -s tests -v`

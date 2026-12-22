@@ -773,11 +773,12 @@ function runsPanel(a){
     <ol class="steps">${steps}</ol>
     ${failed?`<p class="err" style="margin:10px 0 0">${esc(cur.error||"The build failed.")}</p>`:""}
     ${result?`<p style="color:var(--green);font-size:14px;margin:10px 0 0">${result}</p>`:""}
+    ${cur.cleanup_error?`<p class="err" style="margin:10px 0 0">${esc(cur.cleanup_error)}</p>`:""}
     <div class="form-actions" style="margin-top:14px">
       ${cur.run_url?`<a class="pill" href="${esc(cur.run_url)}" target="_blank" rel="noopener">Open log on GitHub</a>`:""}
       ${ACTIVE(cur)&&cur.status!=="importing"?`<button class="pill danger" data-cancel="${cur.id}">Cancel build</button>`:""}
       ${failed?`<button class="pill filled" data-rerun="${cur.id}">Try again</button>`:""}
-      ${failed&&!cur.conclusion?`<button class="pill" data-retry="${cur.id}">Check again</button>`:""}
+      ${failed&&(!cur.conclusion||cur.conclusion==="success")?`<button class="pill" data-retry="${cur.id}">Check again</button>`:""}
     </div>
     ${older.length?`<div class="group-sub"><h4>Earlier builds</h4></div><ul class="history">${older.map(b=>{
       const st = b.status==="done"?'<span class="status ok">Published</span>':b.status==="failed"?'<span class="status bad">Failed</span>':'<span class="status busy">Running</span>';
