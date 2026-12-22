@@ -1146,10 +1146,8 @@ function pickerShell(key, p, phase){
     <div class="form-actions">${b("cancel","Cancel")}</div></div>`;
   if(phase==="done") return `<div class="callout"><span class="status ok" role="status">Ready. The link is filled in.</span>
     <div class="form-actions">${b("close","Close")}</div></div>`;
-  if(phase==="locked") return `<div class="callout"><span>The App Store container is locked. It locks after every restart.</span>
-    <label class="field">Vault passphrase<input type="password" data-as-pass data-key="${esc(key)}" autocomplete="off"></label>
-    <span class="err" role="alert" data-as-error></span>
-    <div class="form-actions">${b("unlock","Unlock","filled")}${b("close","Cancel")}</div></div>`;
+  if(phase==="locked") return `<div class="callout"><span role="status">The App Store container is locked. Unlock it, then come back here.</span>
+    <div class="form-actions"><a class="pill filled" href="/unlock" target="_blank" rel="noopener">Unlock</a>${b("check","Check again")}${b("close","Cancel")}</div></div>`;
   if(phase==="blocked") return `<div class="callout"><span role="status">${esc(p.status.message)}</span>
     <div class="form-actions">${b("check","Check again","filled")}${b("close","Cancel")}</div></div>`;
   return `<div class="callout">
@@ -1171,14 +1169,9 @@ function draw(key){
       const had = el.contains(document.activeElement);
       el.innerHTML = phase==="closed" ? "" : pickerShell(key, p, phase);
       el.dataset.phase = phase;
-      if(had) $("select, input, button", el)?.focus();
+      if(had) $("select, a, button", el)?.focus();
     }
     if(phase==="running") $("[data-as-step]", el).textContent = AS_STEPS[p.job.state] || AS_STEPS.waiting;
-    if(phase==="locked"){
-      const btn = $('[data-as="unlock"]', el);
-      btn.disabled = !!p.unlocking; btn.textContent = p.unlocking ? "Unlocking…" : "Unlock";
-      $("[data-as-error]", el).textContent = p.unlockError;
-    }
     if(phase!=="choose") return;
     const select = $("[data-as-version]", el), list = [...p.pages.values()].flat();
     list.forEach((v,i)=>{
@@ -1201,29 +1194,17 @@ function draw(key){
 function openPicker(key){
   const [appId, input] = key.split("|");
   pickers[key] = Object.assign(pickers[key] || {appId, input, filled:""},
-    {open:true, version:"", acquire:false, job:null, status:null, pages:new Map(), before:"", next:null, loading:false, listError:"", error:"", unlockError:""});   // an unlock may still be on its way
+    {open:true, version:"", acquire:false, job:null, status:null, pages:new Map(), before:"", next:null, loading:false, listError:"", error:""});
   draw(key);
   checkStatus(key);
 }
 async function checkStatus(key){
-  const p = pickers[key];
+  const p = pickers[key], wasLocked = p.status?.state==="locked";
   try{ p.status = await api("/api/appstore/status") }
   catch(e){ p.status = {state:"unreachable", message: e.message} }
+  if(wasLocked && p.status.state==="ready") p.error = "";   // it said "locked"
   draw(key);
   if(p.open && p.status.state==="ready") listVersions(key);
-}
-async function unlockVault(key, input){
-  const p = pickers[key], passphrase = input.value;
-  if(p.unlocking) return;
-  if(!passphrase){ p.unlockError = "Type the passphrase."; draw(key); return input.focus() }
-  input.value = "";                  // it's sent once and kept nowhere
-  p.unlocking = true; p.unlockError = ""; draw(key);
-  let error = "";
-  try{ await api("/api/appstore/unlock", {method:"POST", body: JSON.stringify({passphrase})}) }
-  catch(e){ error = e.message }
-  p.unlocking = false; p.unlockError = error; draw(key);
-  if(error) input.focus(); else p.error = "";
-  checkStatus(key);                  // even after an error: it may have been unlocked elsewhere
 }
 async function listVersions(key){
   const p = pickers[key];
@@ -1299,7 +1280,6 @@ document.addEventListener("click", async e => {
   if(act==="toggle") return !p?.open ? openPicker(key) : running(p) ? undefined : closePicker(key);
   if(act==="close") return closePicker(key);
   if(act==="get") return getApp(key);
-  if(act==="unlock") return unlockVault(key, $("[data-as-pass]", btn.closest(".appstore")));
   if(act==="check"){ p.status = null; draw(key); return checkStatus(key) }
   if(act==="older"){ if(!p.listError){ p.before = p.next; p.next = null } return listVersions(key) }
   const id = act==="cancel" ? p.job?.id : p.status?.running?.id;
@@ -1314,8 +1294,9 @@ document.addEventListener("change", e => {
   const p = pickers[el.dataset.key];
   if(el.type==="checkbox") p.acquire = el.checked; else p.version = el.value;
 });
-document.addEventListener("keydown", e => {
-  if(e.key==="Enter" && e.target.matches("[data-as-pass]")){ e.preventDefault(); unlockVault(e.target.dataset.key, e.target) }
+/* back from the unlock page: carry on by itself */
+window.addEventListener("focus", () => {
+  Object.entries(pickers).forEach(([key,p]) => { if(phaseOf(p)==="locked") checkStatus(key) });
 });
 document.addEventListener("input", e => { if(e.target.matches(".urlfield [data-in]")) forgetFilled(e.target) });
 

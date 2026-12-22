@@ -182,6 +182,16 @@ class AppStoreTests(unittest.TestCase):
             self.assertEqual(self.call("POST", "/api/appstore/unlock", json=body).status_code, 404)
         self.assertEqual(self.fake.state.log, [])
 
+    def test_unlock_page(self):
+        page = lambda c: c.get("/unlock", follow_redirects=False)
+        self.assertEqual(page(TestClient(main.app)).headers["location"], "/login")
+        self.client.cookies.set(main.SESSION_COOKIE, main._new_session())
+        r = page(self.client)
+        self.assertEqual((r.status_code, r.headers["cache-control"]), (200, "no-store"))
+        self.assertIn('autocomplete="current-password"', r.text)
+        with patch.object(appstore, "URL", ""):
+            self.assertEqual(page(self.client).headers["location"], "/admin")
+
     def test_versions(self):
         r = self.call("GET", "/api/appstore/versions?app_id=com.example.tweak").json()
         self.assertFalse(r["loading"])

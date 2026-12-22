@@ -52,6 +52,7 @@ def make_app(service: Service, token: str) -> FastAPI:
             while True:
                 await asyncio.sleep(30)
                 service.expire()
+                service.auto_lock()
         task = asyncio.create_task(tidy())
         yield
         task.cancel()
@@ -181,8 +182,11 @@ def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
     data, run = Path(os.environ.get("DATA_DIR", "/data")), Path(os.environ.get("RUN_DIR", "/run/appstore"))
+    minutes = os.environ.get("LOCK_AFTER_MINUTES", "").strip() or "60"
+    if not (minutes.isascii() and minutes.isdigit()):
+        sys.exit("LOCK_AFTER_MINUTES must be a whole number of minutes, or 0 to never lock by itself.")
     try:
-        service = Service(data, run)
+        service = Service(data, run, int(minutes) * 60)
     except PermissionError:
         sys.exit(f"Can't write to {data} or {run}. The data folder must belong to 99:100 (nobody:users).")
     app = make_app(service, os.environ.get("APPSTORE_TOKEN", ""))

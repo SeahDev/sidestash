@@ -316,6 +316,16 @@ def login_page(request: Request):
     return FileResponse(STATIC / "login.html", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/unlock")
+def unlock_page(request: Request):
+    """A page of its own, so a password manager sees one plain form and fills the right entry."""
+    if not _signed_in(request):
+        return RedirectResponse("/login", 303)
+    if not appstore.configured():
+        return RedirectResponse("/admin", 303)
+    return FileResponse(STATIC / "unlock.html", headers={"Cache-Control": "no-store"})
+
+
 @app.post("/login")
 def login(request: Request, username: str = Form(""), password: str = Form("")):
     """A plain form post, so password managers offer to fill and save it."""

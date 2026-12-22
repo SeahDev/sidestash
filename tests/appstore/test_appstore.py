@@ -163,6 +163,27 @@ class ServiceTests(Base):
         s = self.ready(); s.lock()
         with mock.patch.object(service_mod, "in_memory", lambda f: False), self.assertRaises(VaultError): s.unlock(PASS)
 
+    def test_locks_itself_when_the_time_is_up(self):
+        s = self.ready(); s.auto_lock(); self.assertEqual(s.state(), "ready")
+        s.unlock("anything"); s.lock_at = time.monotonic() - 1       # an unlock while open adds no time
+        self.assertEqual(s.state(), "locked")
+        for start in (lambda: s.fetch("a.b", None, False), lambda: s.versions("a.b", None)):
+            with self.assertRaises(ToolError): start()
+        with self.assertRaises(VaultError): s.login_begin()
+        with s.slot: s.auto_lock(); self.assertTrue(s.vault.unlocked)  # waits for what's running
+        s.job = {"id": "x", "state": "ready"}; s.auto_lock(); self.assertTrue(s.vault.unlocked); s.job = None
+        with self.assertRaises(VaultError): s.unlock("nope nope nope")
+        self.assertEqual(s.state(), "locked"); s.unlock(PASS); self.assertEqual(s.state(), "ready")
+        s.lock_at = 0; s.auto_lock()
+        self.assertIsNone(s.vault._key); self.assertEqual(list(s.home.iterdir()), []); self.assertFalse(s.slot.locked())
+        s.unlock(PASS); self.assertGreater(s.lock_at, time.monotonic() + 3000)
+        s.lock_after = 0; s.lock_at = 0; s.auto_lock(); self.assertEqual(s.state(), "ready")
+
+    def test_download_outlives_the_time_limit(self):
+        s = self.ready(); job = s.fetch("a.b", None, False); s.lock_at = 0; s.auto_lock()
+        self.assertEqual(self.finish(s, job)["state"], "ready"); s.auto_lock(); self.assertTrue(s.file(job["id"]).is_file())
+        s.remove(job["id"]); s.auto_lock(); self.assertFalse(s.vault.unlocked)
+
     def test_failed_login_keeps_session(self):
         s = self.ready(); before = (s.home / ".ipatool/cookies").read_text()
         self.login(s, ok=False)

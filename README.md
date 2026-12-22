@@ -207,8 +207,12 @@ ssh root@TOWER docker exec -i sidestash-appstore appstore import-model < "/path/
 
 Back in the Console, run `appstore login` and sign in. The first time can take a few minutes.
 
-**After a restart or update, the container is locked** until you choose **Get from App Store** and
-type the passphrase, or run `appstore unlock` in its Console. Only Get from App Store needs it. The source, installs, updates, Upload .ipa
+**The container locks an hour after you unlock it, and after a restart or update.** A running
+download finishes first. To change the hour, set **Lock after (minutes)** on the container. Unlock it
+at `https://YOUR-SIDESTASH/unlock` (**Get from App Store** links there), or run `appstore unlock` in
+its Console. In a password manager, save the passphrase as its own login for your Sidestash address
+with the username `app-store-vault`. Password managers go by address, not page, so they may offer
+your dashboard login there too: pick the vault's. Only Get from App Store needs it. The source, installs, updates, Upload .ipa
 and builds keep working while it's locked, stopped or removed.
 
 | Command | What it does |
@@ -222,7 +226,7 @@ and builds keep working while it's locked, stopped or removed.
 encrypted file, `vault.enc`. Unlocked, they exist only in memory; `--memory-swap` in Extra Parameters
 keeps that memory from being swapped to disk (Docker's log warns if your system can't enforce it, in
 which case turn swap off on the server). Sidestash can ask for a status, a
-version list or an app, and never for the login. When you unlock from the dashboard, the passphrase
+version list or an app, and never for the login. When you unlock on that page, the passphrase
 passes through Sidestash, which doesn't save or log it. Use one you don't use anywhere else, and
 only over HTTPS or your home network; or unlock in the Console, and Sidestash never sees it. Your Apple ID is removed from each decrypted app,
 which is then checked and deleted if anything is left. What this can't stop: someone with root on

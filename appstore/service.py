@@ -41,7 +41,8 @@ def mac() -> str:
 
 
 class Service:
-    def __init__(self, data: Path, run: Path):
+    def __init__(self, data: Path, run: Path, lock_after: float = 3600):
+        self.lock_after, self.lock_at = lock_after, 0.0     # seconds open per unlock; 0 means no limit
         self.data, self.run, self.work = data, run, data / "work"
         self.home, self.login_home, self.backup = run / "vault", run / "login", run / "backup"
         for d in (self.work, self.home, self.login_home, self.backup):
@@ -74,10 +75,13 @@ class Service:
     def _set_meta(self, **kw) -> None:
         write_private(self.home / "meta.json", json.dumps({**self._meta(), **kw}).encode())
 
+    def _time_up(self) -> bool:
+        return self.vault.unlocked and bool(self.lock_after) and time.monotonic() >= self.lock_at
+
     def state(self) -> str:
         if not self.vault.exists:
             return "no_vault"
-        if not self.vault.unlocked:
+        if not self.vault.unlocked or self._time_up():      # time's up: nothing new may start
             return "locked"
         if not (self.home / "model.bin").exists():
             return "needs_model"
@@ -102,7 +106,7 @@ class Service:
             self._take()
 
     def _need_unlocked(self) -> None:
-        if not self.vault.unlocked:
+        if not self.vault.unlocked or self._time_up():
             raise VaultError("The vault is locked. Run 'appstore unlock' first." if self.vault.exists
                              else "There's no vault yet. Run 'appstore setup' first.")
 
@@ -111,6 +115,7 @@ class Service:
         try:
             self._only_memory()
             self.vault.create(passphrase, {"keyring-pass": secrets.token_hex(32).encode()})
+            self.lock_at = time.monotonic() + self.lock_after
         finally:
             self.slot.release()
 
@@ -121,14 +126,15 @@ class Service:
     def unlock(self, passphrase: str) -> None:
         self._take()
         try:
-            if self.vault.unlocked:
-                return
+            if self.vault.unlocked and not self._time_up():
+                return              # and no extra time: the passphrase wasn't checked
             self._only_memory()
             if time.monotonic() < self.retry_at:
                 raise VaultError("Too many wrong tries. Wait a minute and try again.", "too_many_tries")
             try:
                 self.vault.unlock(passphrase)
                 self.wrong = 0
+                self.lock_at = time.monotonic() + self.lock_after
             except VaultError:
                 self.wrong += 1
                 if self.wrong >= TRIES:
@@ -142,6 +148,18 @@ class Service:
         self._take(30)
         try:
             self._wipe(self.vault.lock)
+        finally:
+            self.slot.release()
+
+    def auto_lock(self) -> None:
+        """Lock once the time is up, after any running or uncollected download."""
+        if not self._time_up() or not self.slot.acquire(blocking=False):
+            return
+        try:
+            if self._time_up() and not (self.job and self.job["state"] == "ready"):
+                self._wipe(self.vault.lock)
+        except VaultError as e:
+            log.error("%s", e)
         finally:
             self.slot.release()
 
