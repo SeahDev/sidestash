@@ -1,10 +1,12 @@
 """Uploads, sign-in and pages: what must hold whichever way the code behind them is arranged."""
+import asyncio
 import atexit
 import io
 import os
 import plistlib
 import shutil
 import tempfile
+import threading
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -46,7 +48,7 @@ class DashboardTests(unittest.TestCase):
 
         async def releases(repo):
             self.lookups.append("GitHub")
-            return [{"tag_name": "v1.1", "body": "newer"}, {"tag_name": "v1.0", "body": "older"}]
+            return [{"tag_name": "v1.1", "body": "newer"}, {"tag_name": "v1.0", "name": None, "body": "older"}]
 
         for target, name, value in (
             (main, "ADMIN_USER", "admin"), (main, "ADMIN_PASSWORD", "pw"), (main, "ADMIN_TOKEN", "token"),
@@ -79,6 +81,28 @@ class DashboardTests(unittest.TestCase):
                 r = c.post(path, files={"file": ("a.ipa", content)})
                 self.assertEqual(r.status_code, 400, r.text)
                 self.assertEqual(self.leftovers(), [])
+
+    def test_an_upload_cancelled_as_it_starts_leaves_no_file_behind(self):
+        started, go = threading.Event(), threading.Event()
+        real = asyncio.to_thread
+
+        async def slow(func, *args):
+            def run():
+                started.set()
+                go.wait(5)
+                return func(*args)
+            return await real(run)
+
+        async def cancel():
+            task = asyncio.create_task(main.save_upload(main.UploadFile(io.BytesIO(b"x" * 100))))
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            go.set()
+        with patch.object(main.asyncio, "to_thread", slow):
+            asyncio.run(cancel())      # also waits for the worker thread
+        self.assertEqual(self.leftovers(), [])
 
     def test_upload_is_published_once(self):
         c = self.client(Authorization="Bearer token")

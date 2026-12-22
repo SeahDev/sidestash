@@ -31,7 +31,7 @@ jobs:
         with:
           push: true
           provenance: false
-          # Reuse unchanged layers, so an update only downloads what changed.
+          # Reuse unchanged layers between builds. They stay identical, so servers needn't download them again.
           cache-from: type=gha,scope=sidestash
           cache-to: type=gha,scope=sidestash,mode=max
           tags: |

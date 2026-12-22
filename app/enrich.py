@@ -69,7 +69,7 @@ def pick_release(releases: list[dict], tweak_version: str | None) -> dict | None
         "body": clean_markdown(pick.get("body", "")),
         "url": pick.get("html_url", ""),
         "published_at": pick.get("published_at", ""),
-        "matched": bool(tweak_version and pick.get("tag_name") and tweak_version in (pick.get("tag_name", "") + pick.get("name", ""))),
+        "matched": bool(tweak_version and pick.get("tag_name") and tweak_version in pick["tag_name"] + (pick.get("name") or "")),
     }
 
 

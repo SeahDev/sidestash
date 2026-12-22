@@ -244,12 +244,9 @@ def base_url(request: Request) -> str:
 
 async def save_upload(upload: UploadFile) -> Path:
     tmp = TMP_DIR / f"{new_id()}.part"
-
-    def write():
-        with open(tmp, "wb") as f:
-            shutil.copyfileobj(upload.file, f, 1 << 20)
     try:
-        await asyncio.to_thread(write)   # large: other requests carry on meanwhile
+        with open(tmp, "wb") as f:       # opened here, so a cancelled upload can't create it afterwards
+            await asyncio.to_thread(shutil.copyfileobj, upload.file, f, 1 << 20)   # large: other requests carry on
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
