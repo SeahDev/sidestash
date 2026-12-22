@@ -63,6 +63,7 @@ class Service:
         except (FileNotFoundError, ValueError):
             self.names = {}
         self.wrong, self.retry_at = 0, 0.0
+        self.unclean = False        # something unlocked couldn't be deleted yet; auto_lock tries again
 
     # ---------------- vault ----------------
 
@@ -114,6 +115,7 @@ class Service:
         self._take()
         try:
             self._only_memory()
+            self._finish_cleaning()
             self.vault.create(passphrase, {"keyring-pass": secrets.token_hex(32).encode()})
             self.lock_at = time.monotonic() + self.lock_after
         finally:
@@ -129,6 +131,7 @@ class Service:
             if self.vault.unlocked and not self._time_up():
                 return              # and no extra time: the passphrase wasn't checked
             self._only_memory()
+            self._finish_cleaning()
             if time.monotonic() < self.retry_at:
                 raise VaultError("Too many wrong tries. Wait a minute and try again.", "too_many_tries")
             try:
@@ -152,12 +155,14 @@ class Service:
             self.slot.release()
 
     def auto_lock(self) -> None:
-        """Lock once the time is up, after any running or uncollected download."""
-        if not self._time_up() or not self.slot.acquire(blocking=False):
+        """Lock once the time is up, after any running or uncollected download.
+        Also finishes a clean-up that failed earlier."""
+        due = lambda: self._time_up() or self.unclean
+        if not due() or not self.slot.acquire(blocking=False):
             return
         try:
-            if self._time_up() and not (self.job and self.job["state"] == "ready"):
-                self._wipe(self.vault.lock)
+            if due() and not (self.job and self.job["state"] == "ready"):
+                self._wipe(self.vault.lock, keep_failure=True)
         except VaultError as e:
             log.error("%s", e)
         finally:
@@ -171,10 +176,16 @@ class Service:
         finally:
             self.slot.release()
 
-    def _wipe(self, close) -> None:
+    def _finish_cleaning(self) -> None:
+        """Before opening the vault: nothing may be left that a later clean-up would still be after."""
+        if self.unclean:
+            self._wipe(self.vault.lock)
+
+    def _wipe(self, close, keep_failure: bool = False) -> None:
         """Close the vault and clear every folder a secret or an app could be left in."""
         with self.job_lock:
-            self.job = None
+            if not (keep_failure and self.job and self.job["state"] == "failed"):   # Sidestash may still ask why
+                self.job = None
         failed = False
         for step in (close, *(lambda d=d: empty(d) for d in (self.login_home, self.backup, self.work))):
             try:
@@ -182,6 +193,7 @@ class Service:
             except OSError as e:
                 log.error("couldn't clear everything (%s)", type(e).__name__)
                 failed = True
+        self.unclean = failed
         if failed and close == self.vault.forget and self.vault.exists:
             raise VaultError("The vault is closed, but its file couldn't be deleted. Check the data folder's permissions, then run 'appstore forget' again.")
         if failed:
@@ -323,6 +335,7 @@ class Service:
             self._take()
             self.loading = bundle
             try:
+                self._need_ready()
                 threading.Thread(target=self._load, args=(bundle, None if not fresh else page), daemon=True).start()
             except BaseException:
                 self.loading = None
@@ -332,8 +345,12 @@ class Service:
                 "next": page[-1] if page and start + PAGE < len(ids) else None}
 
     def _load(self, bundle: str, page: list[str] | None) -> None:
+        def in_time():
+            if self._time_up():
+                raise ToolError("cancelled")
         try:
             if page is None:
+                in_time()
                 r = self._ipatool(["list-versions", "-b", bundle], 180)
                 ids = [str(i) for i in r.get("externalVersionIdentifiers") or [] if re.fullmatch(r"\d{1,20}", str(i))]
                 if not ids:
@@ -343,6 +360,7 @@ class Service:
             for i in page:
                 if i in self.names.get(bundle, {}):
                     continue
+                in_time()
                 r = self._ipatool(["get-version-metadata", "-b", bundle, "--external-version-id", i], 180)
                 self.names = {**self.names, bundle: {**self.names.get(bundle, {}), i: {
                     "version": str(r.get("displayVersion", ""))[:40], "date": str(r.get("releaseDate", ""))[:10]}}}

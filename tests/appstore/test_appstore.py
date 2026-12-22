@@ -184,6 +184,38 @@ class ServiceTests(Base):
         self.assertEqual(self.finish(s, job)["state"], "ready"); s.auto_lock(); self.assertTrue(s.file(job["id"]).is_file())
         s.remove(job["id"]); s.auto_lock(); self.assertFalse(s.vault.unlocked)
 
+    def test_version_lookup_stops_when_the_time_is_up(self):
+        s = self.ready(); real, calls = s._ipatool, []
+        def slow(args, timeout):
+            calls.append(args[0]); r = real(args, timeout)
+            if len(calls) == 2: s.lock_at = 0
+            return r
+        with mock.patch.object(s, "_ipatool", slow):
+            s.versions("a.b", None)
+            for _ in range(100):
+                if not s.slot.locked(): break
+                time.sleep(0.05)
+        self.assertEqual(calls, ["list-versions", "get-version-metadata"]); self.assertEqual(s.version_errors, {})
+        s.auto_lock(); self.assertFalse(s.vault.unlocked)
+        s.unlock(PASS); s.ids.clear(); take = s._take
+        def late(*a): take(*a); s.lock_at = 0
+        with mock.patch.object(s, "_take", late), self.assertRaises(ToolError): s.versions("a.b", None)
+        self.assertFalse(s.slot.locked()); self.assertIsNone(s.loading)
+
+    def test_failed_cleanup_is_tried_again(self):
+        s = self.ready(); s.lock_at = 0
+        with mock.patch.object(vault_mod.shutil, "rmtree", side_effect=OSError), mock.patch.object(Path, "unlink", side_effect=OSError):
+            s.auto_lock(); self.assertTrue(s.unclean); self.assertTrue(list(s.home.iterdir()))
+            with self.assertRaises(VaultError): s.unlock(PASS)
+            self.assertEqual((s.state(), s.wrong), ("locked", 0))
+        s.auto_lock(); self.assertFalse(s.unclean); self.assertEqual(list(s.home.iterdir()), [])
+        s.unclean = True; s.unlock(PASS); s.auto_lock(); self.assertEqual(s.state(), "ready")
+
+    def test_auto_lock_keeps_the_reason_a_download_failed(self):
+        s = self.ready(); s.job = {"id": "x", "state": "failed", "error": {"code": "needs_login"}}; s.lock_at = 0
+        s.auto_lock(); self.assertFalse(s.vault.unlocked); self.assertEqual(s.find("x")["error"]["code"], "needs_login")
+        s.unlock(PASS); s.lock(); self.assertIsNone(s.job)
+
     def test_failed_login_keeps_session(self):
         s = self.ready(); before = (s.home / ".ipatool/cookies").read_text()
         self.login(s, ok=False)
