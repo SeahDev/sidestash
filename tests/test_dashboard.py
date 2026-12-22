@@ -309,6 +309,7 @@ class DashboardTests(unittest.TestCase):
         with patch.object(password.os, "replace", side_effect=OSError):
             self.assertEqual(change(here, current="pw", new=new).status_code, 500)
         self.assertEqual(list(store_mod.DATA_DIR.glob("*.tmp")), [])
+        here, other = self.signed_in(), self.signed_in()     # they may have to sign in again
         self.assertEqual(self.login(self.client(), "pw"), "/admin")
         r = change(here, current="pw", new=new)
         self.assertEqual((r.status_code, r.json()), (200, {"ok": True, "vault": "none"}))
@@ -341,6 +342,9 @@ class DashboardTests(unittest.TestCase):
         for damage in ({"v": 9}, {"salt": ""}, {"hash": good["hash"][:-2]}, {"hash": 5}):
             password.FILE.write_text(json.dumps({**good, **damage}))
             self.assertEqual(c.get("/api/state").status_code, 401, damage)
+        flipped = ("1" if good["salt"][0] == "0" else "0") + good["salt"][1:]
+        password.FILE.write_text(json.dumps({**good, "salt": flipped}))
+        self.assertEqual(c.get("/api/state").status_code, 401)
         password.FILE.unlink()
         password.FILE.symlink_to("/nowhere/at/all")
         self.assertEqual(self.login(self.client(), "pw"), "wrong")
@@ -351,6 +355,36 @@ class DashboardTests(unittest.TestCase):
         password.FILE.unlink()
         self.assertEqual(old.get("/api/state").status_code, 401)
         self.assertEqual(here.get("/api/state").status_code, 401)
+
+    def test_a_disk_error_never_brings_the_first_password_back(self):
+        password.save("a new long password")
+        real = os.lstat
+
+        def lstat(path, *a, **kw):
+            if str(path) == str(password.FILE):
+                raise OSError(5, "I/O error")
+            return real(path, *a, **kw)
+        with patch.object(password.os, "lstat", lstat):
+            self.assertEqual(self.login(self.client(), "pw"), "wrong")
+
+    def test_nothing_changes_unless_old_sign_ins_can_be_ended(self):
+        here, real = self.signed_in(), password.write_private
+
+        def full(path, text):
+            if path == main._KEY_FILE:
+                raise OSError
+            real(path, text)
+        with patch.object(password, "write_private", full):
+            r = here.post("/api/password", json={"current": "pw", "new": "a new long password"})
+        self.assertEqual((r.status_code, password.is_saved()), (500, False))
+        self.assertEqual(self.login(self.client(), "pw"), "/admin")
+
+    def test_an_error_after_the_change_doesnt_say_nothing_changed(self):
+        here, late = self.signed_in(), self.client()
+        with patch.object(main, "_new_session", side_effect=OSError):
+            r = here.post("/api/password", json={"current": "pw", "new": "a new long password"})
+        self.assertEqual((r.status_code, r.json()["ok"]), (200, True))
+        self.assertEqual(self.login(late, "a new long password"), "/admin")
 
     def test_a_very_long_first_password_still_works(self):
         long = "x" * 1100

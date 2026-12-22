@@ -205,6 +205,13 @@ class ServiceTests(Base):
         with self.assertRaisesRegex(VaultError, "Too many"): s.change_passphrase(PASS, new)
         s.retry_at = 0; s.unlock(PASS); self.assertEqual(s.state(), "ready"); self.assertFalse(s.slot.locked())
 
+    def test_a_failed_reopening_is_cleaned_up_later(self):
+        s = self.ready(); s.lock_at = time.monotonic() - 1
+        with mock.patch.object(vault_mod, "empty", side_effect=OSError), self.assertRaises(OSError): s.unlock(PASS)
+        self.assertEqual(s.state(), "locked"); self.assertTrue(list(s.home.iterdir()))
+        s.auto_lock(); self.assertEqual(list(s.home.iterdir()), [])
+        s.unlock(PASS); self.assertEqual(s.state(), "ready")
+
     def test_not_tmpfs_stays_locked(self):
         s = self.ready(); s.lock()
         with mock.patch.object(service_mod, "in_memory", lambda f: False), self.assertRaises(VaultError): s.unlock(PASS)

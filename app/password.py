@@ -29,7 +29,14 @@ def _hash(password: str, salt: bytes) -> bytes:
 
 
 def is_saved() -> bool:
-    return os.path.lexists(FILE)
+    """Only a file that's certainly not there counts as not saved: a disk error must not bring ADMIN_PASSWORD back."""
+    try:
+        os.lstat(FILE)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def _saved() -> tuple[bytes, bytes] | None:
@@ -65,7 +72,7 @@ def fingerprint() -> str:
     """Changes with the password, so sign-ins signed with it end. ValueError if there's none to go by."""
     saved = _saved()
     if saved:
-        return saved[1].hex()
+        return saved[0].hex() + saved[1].hex()
     if not FROM_ENV:
         raise ValueError
     return FROM_ENV

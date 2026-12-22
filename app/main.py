@@ -11,7 +11,7 @@ import shutil
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -465,14 +465,17 @@ async def change_password(request: Request):
         raise HTTPException(400, "That's the password you have now. Choose a new one.")
 
     def save() -> str:
+        _new_key()      # first, so no earlier sign-in can work again if the password is ever reset
         password_.save(new)
-        with suppress(OSError):     # so no earlier sign-in works again if the password is ever reset
-            _new_key()
-        return _new_session()
+        try:
+            return _new_session()
+        except (OSError, ValueError):       # it has changed all the same: you just have to sign in
+            return ""
     try:
         session = await _confirm(request, current, save)
     except OSError:
-        raise HTTPException(500, "The new password couldn't be saved, so nothing changed. Check that /data has space.") from None
+        raise HTTPException(500, "The new password couldn't be saved, so your current one still works. You may have to "
+                                 "sign in again. Check that /data has space.") from None
     vault = "none"
     if appstore.configured():
         try:
@@ -480,7 +483,8 @@ async def change_password(request: Request):
             vault = "changed"
         except appstore.AppStoreError as e:
             vault = "none" if e.code == "no_vault" else "asks"
-    return _sign_in(request, JSONResponse({"ok": True, "vault": vault}), session)
+    r = JSONResponse({"ok": True, "vault": vault})
+    return _sign_in(request, r, session) if session else r
 
 
 @app.post("/logout")

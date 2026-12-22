@@ -131,7 +131,11 @@ class Service:
                 return              # and no extra time: the passphrase wasn't checked
             self._only_memory()
             self._finish_cleaning()
-            self._try(self.vault.unlock, passphrase)
+            try:
+                self._try(self.vault.unlock, passphrase)
+            except BaseException:       # it may have stopped halfway: auto_lock clears what's left
+                self.unclean = not self.vault.unlocked and any(self.home.iterdir())
+                raise
             self.lock_at = time.monotonic() + self.lock_after
         finally:
             self.slot.release()
