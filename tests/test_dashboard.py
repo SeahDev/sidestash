@@ -368,13 +368,8 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(self.login(self.client(), "pw"), "wrong")
 
     def test_nothing_changes_unless_old_sign_ins_can_be_ended(self):
-        here, real = self.signed_in(), main.write_private
-
-        def full(path, text):
-            if path == main._KEY_FILE:
-                raise OSError
-            real(path, text)
-        with patch.object(main, "write_private", full):
+        here = self.signed_in()
+        with patch.object(main, "write_private", side_effect=OSError):
             r = here.post("/api/password", json={"current": "pw", "new": "a new long password"})
         self.assertEqual((r.status_code, password.is_saved()), (500, False))
         self.assertEqual(self.login(self.client(), "pw"), "/admin")

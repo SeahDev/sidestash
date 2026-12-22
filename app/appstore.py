@@ -97,7 +97,7 @@ def _refusal(status: int, r: httpx.Response | None) -> AppStoreError:
         e = r.json()["error"]
         code, message = str(e["code"])[:40], str(e["message"])[:300]
     except Exception:
-        return AppStoreError("not_found" if status == 404 else "failed")
+        return AppStoreError("no_route" if status == 404 else "failed")
     return AppStoreError(code, message.replace(TOKEN, "…"))
 
 
@@ -147,7 +147,7 @@ async def unlock(passphrase: str, old: str = "") -> str:
         try:
             await change_passphrase(old, passphrase)
         except AppStoreError as e:
-            if e.code == "not_found":       # a container from before it could do this
+            if e.code == "no_route":       # a container from before it could do this
                 passphrase, note = old, "Unlocked. Update the App Store container, or it will keep asking for its old passphrase."
             elif e.code != "wrong_passphrase":      # it may have moved in an earlier try, so see if it opens
                 raise
@@ -236,7 +236,7 @@ async def _wait(client, remote) -> None:
                 await asyncio.sleep(PAUSE)
                 continue
             # a job the companion no longer knows is a 404 with no error of its own
-            raise AppStoreError("lost") if e.code in ("not_found", "failed") else e
+            raise AppStoreError("lost") if e.code in ("no_route", "failed") else e
         if r.get("state") == "ready":
             return
         if r.get("state") == "failed":
