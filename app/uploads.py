@@ -79,9 +79,10 @@ def remove(uid: str) -> bool:
     return True
 
 
-def forget_dead_links() -> None:
+def forget_dead_links() -> bool:
     """Blank saved build inputs that point to an upload that no longer exists,
-    so the form doesn't offer a link that would 404."""
+    so the form doesn't offer a link that would 404. Returns True if any did."""
+    changed = False
     live = {u["token"] for u in _list()}
     for app in store.data["apps"].values():
         saved = (app.get("build") or {}).get("inputs") or {}
@@ -89,6 +90,8 @@ def forget_dead_links() -> None:
             m = LINK.search(str(v))
             if m and m.group(1) not in live:
                 saved[k] = ""
+                changed = True
+    return changed
 
 
 def remove_linked(values) -> None:
@@ -122,8 +125,8 @@ async def prune_loop() -> None:
 def prune() -> None:
     for u in [u for u in _list() if not _fresh(u)]:
         remove(u["id"])
-    forget_dead_links()   # also catches links whose upload was deleted by an older version
-    store.save()
+    if forget_dead_links():   # also catches links whose upload was deleted by an older version
+        store.save()
 
 
 def link(base: str, u: dict) -> str:

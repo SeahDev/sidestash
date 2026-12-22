@@ -16,24 +16,17 @@ import httpx
 
 from . import tools
 from . import shots
-from .enrich import GITHUB_RELEASES_TOKEN, gh_headers
-from .ingest import is_own, refresh_appstore
-from .store import now_iso, store
+from .enrich import API, get_releases, gh_headers
+from .ingest import refresh_appstore
+from .source import version_tuple
+from .store import is_own, now_iso, store
 
 log = logging.getLogger("upstream")
-API = "https://api.github.com"
 CHECK_HOURS = float(os.environ.get("UPDATE_CHECK_HOURS", "6") or 0)
 
 
 class SyncError(Exception):
     pass
-
-
-def vtuple(s: str) -> tuple:
-    nums = [int(x) for x in re.findall(r"\d+", s or "")]
-    while nums and nums[-1] == 0:
-        nums.pop()
-    return tuple(nums)
 
 
 def release_version(rel: dict) -> str:
@@ -44,10 +37,9 @@ def release_version(rel: dict) -> str:
 def _published_tweak(bundle_id: str) -> str:
     """The newest version you've published to compare releases with: the tweak
     version for a tweaked app, the app's own version for an app you made."""
-    own = (store.data["apps"].get(bundle_id) or {}).get("kind") == "own"
-    key = "version" if own else "tweakVersion"
+    key = "version" if is_own(store.data["apps"].get(bundle_id) or {}) else "tweakVersion"
     vs = [v for v in store.data["versions"] if v["bundleIdentifier"] == bundle_id and v.get(key)]
-    return max((v[key] for v in vs), key=vtuple, default="")
+    return max((v[key] for v in vs), key=version_tuple, default="")
 
 
 def current_fork(app: dict) -> dict | None:
@@ -79,15 +71,12 @@ def mark_newer(rel: dict, bundle_id: str) -> dict:
     right away instead of at the next update check."""
     mine = _published_tweak(bundle_id)
     rel["published_tweak"] = mine
-    rel["newer"] = bool(rel.get("version") and (not mine or vtuple(rel["version"]) > vtuple(mine)))
+    rel["newer"] = bool(rel.get("version") and (not mine or version_tuple(rel["version"]) > version_tuple(mine)))
     return rel
 
 
 async def _latest_release(c: httpx.AsyncClient, repo: str) -> dict | None:
-    r = await c.get(f"{API}/repos/{repo}/releases", params={"per_page": 10})
-    if r.status_code in (401, 403, 404) and GITHUB_RELEASES_TOKEN:   # a private repo only it can read
-        r = await c.get(f"{API}/repos/{repo}/releases", params={"per_page": 10},
-                        headers=gh_headers(GITHUB_RELEASES_TOKEN))
+    r = await get_releases(c, repo, 10)
     if r.status_code == 404:
         raise SyncError(f"GitHub can't find {repo}.")
     r.raise_for_status()

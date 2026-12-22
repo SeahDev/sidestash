@@ -8,12 +8,11 @@ import struct
 
 import httpx
 
-from .enrich import GITHUB_RELEASES_TOKEN, GITHUB_TOKEN, gh_headers
+from .enrich import API, GITHUB_RELEASES_TOKEN, GITHUB_TOKEN, gh_headers
 from .ingest import slug
 from .store import ICON_DIR, store
 
 log = logging.getLogger("sidestash.shots")
-API = "https://api.github.com"
 MAX_BYTES = 20 * 1024 * 1024
 
 # github.com/<owner>/<repo>/blob|raw/<ref>/<path>  and  raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>

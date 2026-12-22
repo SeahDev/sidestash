@@ -1,6 +1,8 @@
 """Tiny JSON-file database. One writer (this process), atomic saves."""
+import asyncio
 import copy
 import json
+import logging
 import os
 import re
 import threading
@@ -52,6 +54,28 @@ def new_id() -> str:
 
 def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def is_own(app: dict) -> bool:
+    """An app you made, not a modified App Store app."""
+    return app.get("kind") == "own"
+
+
+async def save_stream(chunks, path: Path) -> None:
+    """Write a download to disk without holding up other requests."""
+    with open(path, "wb") as f:
+        async for chunk in chunks:
+            await asyncio.to_thread(f.write, chunk)
+
+
+def clear_tmp() -> None:
+    """At startup: files left by an upload, build import or backup that a restart cut off."""
+    for pattern in ("*.part", "*.ipa", "artifact-*.zip", "backup-*.zip"):
+        for f in TMP_DIR.glob(pattern):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError as e:   # never worth keeping the source offline for
+                logging.warning("couldn't delete a leftover file (%s)", type(e).__name__)
 
 
 class Store:

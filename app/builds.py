@@ -16,13 +16,12 @@ from pathlib import Path
 import httpx
 
 from . import appstore, uploads
-from .enrich import GITHUB_TOKEN, gh_headers
+from .enrich import API, GITHUB_TOKEN, gh_headers
 from .ingest import ingest
 from .ipa import INFO_RE
-from .store import TMP_DIR, new_id, now_iso, store
+from .store import TMP_DIR, new_id, now_iso, save_stream, store
 
 log = logging.getLogger("builds")
-API = "https://api.github.com"
 POLL_SECONDS = 30
 TIMEOUT = dt.timedelta(hours=3)
 NO_RUN = dt.timedelta(minutes=15)  # how long GitHub may take to list a new run
@@ -392,14 +391,12 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
         if DEB.search(art["name"].lower()) and not art["name"].lower().endswith((".ipa", ".tipa")):
             continue
         zpath = TMP_DIR / f"artifact-{art['id']}.zip"
-        async with c.stream("GET", art["archive_download_url"]) as resp:
-            if resp.status_code in (404, 410):
-                raise BuildError("An artifact is no longer available from GitHub. Start a new build.")
-            resp.raise_for_status()
-            with open(zpath, "wb") as f:
-                async for chunk in resp.aiter_bytes(1 << 20):
-                    f.write(chunk)
         try:
+            async with c.stream("GET", art["archive_download_url"]) as resp:
+                if resp.status_code in (404, 410):
+                    raise BuildError("An artifact is no longer available from GitHub. Start a new build.")
+                resp.raise_for_status()
+                await save_stream(resp.aiter_bytes(1 << 20), zpath)
             found, names = await asyncio.to_thread(_extract_ipas, zpath, art["name"])
         except DAMAGED:
             # An unzipped upload keeps its file name, so a log.txt can be skipped. Anything
@@ -412,9 +409,13 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
         finally:
             zpath.unlink(missing_ok=True)
         seen += names
-        for ipa_path, name in found:
-            v = await ingest(ipa_path, name, origin=f"actions:{build['run_id']}")
-            imported.append({"version": v["version"], "file": name, "duplicate": v.get("duplicate", False)})
+        try:
+            for ipa_path, name in found:
+                v = await ingest(ipa_path, name, origin=f"actions:{build['run_id']}")
+                imported.append({"version": v["version"], "file": name, "duplicate": v.get("duplicate", False)})
+        finally:
+            for ipa_path, _ in found:   # the ones after a failure; the rest were moved
+                ipa_path.unlink(missing_ok=True)
 
     if not imported:
         listing = ", ".join(seen[:6]) + (" …" if len(seen) > 6 else "")
@@ -452,8 +453,7 @@ def _copy_member(z: zipfile.ZipFile, name: str) -> Path:
     target = TMP_DIR / f"{new_id()}.ipa"
     try:
         with z.open(name) as src, open(target, "wb") as dst:
-            while chunk := src.read(1 << 20):
-                dst.write(chunk)
+            shutil.copyfileobj(src, dst, 1 << 20)
     except BaseException:
         target.unlink(missing_ok=True)
         raise
@@ -479,7 +479,7 @@ def _extract_ipas(zpath: Path, artifact_name: str, depth: int = 0) -> tuple[list
             if any(INFO_RE.match(n) for n in names):
                 _check_ipa(zpath)
                 target = TMP_DIR / f"{new_id()}.ipa"
-                shutil.copyfile(zpath, target)
+                zpath.rename(target)   # not a copy: these can be gigabytes
                 return [(target, _ipa_name(artifact_name))], [artifact_name]
             for name in names:
                 low = name.lower()

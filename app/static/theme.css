@@ -1,0 +1,32 @@
+/* Put into every page's <style> by page() in main.py. */
+/* SF Pro Text below 20px, SF Pro Display from 20px up, SF Mono for identifiers (built by scripts/build-fonts.py) */
+@font-face{font-family:"SF Pro Text";font-weight:400;font-display:swap;src:url(/fonts/sf-pro-text-regular.woff2) format("woff2")}
+@font-face{font-family:"SF Pro Text";font-weight:500;font-display:swap;src:url(/fonts/sf-pro-text-medium.woff2) format("woff2")}
+@font-face{font-family:"SF Pro Text";font-weight:600;font-display:swap;src:url(/fonts/sf-pro-text-semibold.woff2) format("woff2")}
+@font-face{font-family:"SF Pro Text";font-weight:700;font-display:swap;src:url(/fonts/sf-pro-text-bold.woff2) format("woff2")}
+@font-face{font-family:"SF Pro Display";font-weight:600;font-display:swap;src:url(/fonts/sf-pro-display-semibold.woff2) format("woff2")}
+@font-face{font-family:"SF Pro Display";font-weight:700;font-display:swap;src:url(/fonts/sf-pro-display-bold.woff2) format("woff2")}
+@font-face{font-family:"SF Mono";font-weight:400;font-display:swap;src:url(/fonts/sf-mono-regular.woff2) format("woff2")}
+/* Product-page look: big rounded icons, bold titles, pill buttons, gray secondary text,
+   thin separators, blue only for things you can press. */
+:root{
+  --bg:#ffffff; --bg-2:#f5f5f7; --fill:#ececf0; --sep:#d2d2d7; --sep-soft:#e8e8ed;
+  --text:#1d1d1f; --text-2:#6e6e73; --text-3:#86868b;
+  --accent:#0071e3; --accent-pressed:#0062c4; --on-accent:#ffffff; --pill:#f0f0f5;
+  --green:#248a3d; --orange:#b25000; --red:#d70015;
+  --bar:rgba(255,255,255,.82);
+  --font:"SF Pro Text",-apple-system,BlinkMacSystemFont,"Helvetica Neue",system-ui,sans-serif;
+  --font-display:"SF Pro Display","SF Pro Text",-apple-system,BlinkMacSystemFont,"Helvetica Neue",system-ui,sans-serif;
+  --mono:"SF Mono",ui-monospace,Menlo,Consolas,monospace;
+  --icon-radius:22.5%; --icon-edge:rgba(0,0,0,.14);
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#000000; --bg-2:#161617; --fill:#232326; --sep:#424245; --sep-soft:#2c2c2e;
+    --text:#f5f5f7; --text-2:#a1a1a6; --text-3:#86868b;
+    --accent:#2997ff; --accent-pressed:#0a84ff; --on-accent:#ffffff; --pill:#2c2c2e;
+    --green:#30d158; --orange:#ff9f0a; --red:#ff453a;
+    --bar:rgba(22,22,23,.82); --icon-edge:rgba(255,255,255,.22); color-scheme:dark;
+  }
+}

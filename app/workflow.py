@@ -2,9 +2,7 @@
 import httpx
 import yaml
 
-from .enrich import gh_headers
-
-API = "https://api.github.com"
+from .enrich import API, gh_headers
 
 
 class WorkflowError(Exception):

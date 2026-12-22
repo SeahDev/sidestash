@@ -19,11 +19,10 @@ from urllib.parse import quote
 
 import httpx
 
-from .enrich import gh_headers
+from .enrich import API, gh_headers
 from .store import now_iso, store
 
 log = logging.getLogger("tools")
-API = "https://api.github.com"
 PINS_FILE = "pins.json"
 
 
@@ -130,23 +129,17 @@ async def check_repo(c: httpx.AsyncClient, repo: str, branch: str) -> dict | Non
     return out
 
 
-async def check_all(c: httpx.AsyncClient | None = None) -> dict:
+async def check_all(c: httpx.AsyncClient) -> dict:
     """Check every build repo that has a pins.json. Stored under store.data['tools']."""
-    own = c is None
-    c = c or httpx.AsyncClient(timeout=60, headers=gh_headers(), follow_redirects=True)
     result = {}
-    try:
-        for repo, branch in build_repos():
-            try:
-                info = await check_repo(c, repo, branch)
-            except (httpx.HTTPError, ToolsError) as e:
-                info = {"repo": repo, "branch": branch, "checked": now_iso(), "pins": {},
-                        "errors": [str(e) if isinstance(e, ToolsError) else f"Couldn't read {PINS_FILE} from {repo}."]}
-            if info:
-                result[repo] = info
-    finally:
-        if own:
-            await c.aclose()
+    for repo, branch in build_repos():
+        try:
+            info = await check_repo(c, repo, branch)
+        except (httpx.HTTPError, ToolsError) as e:
+            info = {"repo": repo, "branch": branch, "checked": now_iso(), "pins": {},
+                    "errors": [str(e) if isinstance(e, ToolsError) else f"Couldn't read {PINS_FILE} from {repo}."]}
+        if info:
+            result[repo] = info
     store.data["tools"] = result
     store.save()
     return result

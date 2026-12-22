@@ -4,6 +4,9 @@ import re
 
 import httpx
 
+from .store import is_own
+
+API = "https://api.github.com"
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 # Optional read-only token from another account, for release notes in private
 # repos GITHUB_TOKEN can't see (a fine-grained token only reaches its own
@@ -33,19 +36,26 @@ def clean_markdown(text: str) -> str:
     return text.strip()
 
 
-async def github_release(repo: str, tweak_version: str | None) -> dict | None:
-    """Release matching the tweak version, else the newest stable release."""
+async def get_releases(c: httpx.AsyncClient, repo: str, count: int) -> httpx.Response:
+    """GitHub's answer for a repo's newest releases."""
+    url, params = f"{API}/repos/{repo}/releases", {"per_page": count}
+    r = await c.get(url, params=params, headers=gh_headers())
+    if r.status_code in (401, 403, 404) and GITHUB_RELEASES_TOKEN:
+        # A private repo only the releases token can read (GitHub says 404 for those).
+        r = await c.get(url, params=params, headers=gh_headers(GITHUB_RELEASES_TOKEN))
+    return r
+
+
+async def github_releases(repo: str) -> list[dict]:
     if not repo:
-        return None
-    url = f"https://api.github.com/repos/{repo}/releases"
+        return []
     async with httpx.AsyncClient(timeout=20) as c:
-        r = await c.get(url, params={"per_page": 30}, headers=gh_headers())
-        if r.status_code in (401, 403, 404) and GITHUB_RELEASES_TOKEN:
-            # A private repo only the releases token can read (GitHub says 404 for those).
-            r = await c.get(url, params={"per_page": 30}, headers=gh_headers(GITHUB_RELEASES_TOKEN))
-        if r.status_code != 200:
-            return None
-        releases = [x for x in r.json() if not x.get("draft")]
+        r = await get_releases(c, repo, 30)
+    return [x for x in r.json() if not x.get("draft")] if r.status_code == 200 else []
+
+
+def pick_release(releases: list[dict], tweak_version: str | None) -> dict | None:
+    """Release matching the tweak version, else the newest stable release."""
     if not releases:
         return None
     pick = None
@@ -102,7 +112,7 @@ async def appstore_lookup(bundle_id: str, country: str = "us") -> dict:
 
 def compose_notes(app: dict, version: dict) -> str:
     """The text shown under a version in AltStore."""
-    own = app.get("kind") == "own"   # your own app: no tweak version, no App Store notes
+    own = is_own(app)   # your own app: no tweak version, no App Store notes
     parts = []
     if version.get("custom_notes"):
         parts.append(version["custom_notes"].strip())

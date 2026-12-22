@@ -31,6 +31,9 @@ jobs:
         with:
           push: true
           provenance: false
+          # Reuse unchanged layers, so an update only downloads what changed.
+          cache-from: type=gha,scope=sidestash
+          cache-to: type=gha,scope=sidestash,mode=max
           tags: |
             ${{ steps.name.outputs.image }}:${{ steps.name.outputs.tag }}
             ${{ steps.name.outputs.image }}:${{ github.sha }}
@@ -41,6 +44,8 @@ jobs:
           provenance: false
           file: appstore/Dockerfile
           platforms: linux/amd64
+          cache-from: type=gha,scope=appstore
+          cache-to: type=gha,scope=appstore,mode=max
           tags: |
             ${{ steps.name.outputs.image }}-appstore:${{ steps.name.outputs.tag }}
             ${{ steps.name.outputs.image }}-appstore:${{ github.sha }}

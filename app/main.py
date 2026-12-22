@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import time
 import zipfile
 from contextlib import asynccontextmanager
@@ -14,16 +15,15 @@ from pathlib import Path
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from starlette.background import BackgroundTask
 
 from . import appstore, builds, news, shots, tools, upstream, uploads, workflow
 from .enrich import compose_notes
-from . import ingest as ingest_mod
-from .ingest import enrich_version, ingest, refresh_appstore, slug
+from .ingest import backfill_ipa_icons, enrich_versions, ingest, refresh_appstore, refresh_ipa_icon, slug
 from .ipa import IPAError, inspect_ipa
 from .source import CATEGORIES, app_category, build_playcover, build_source, category_id
-from .store import DATA_DIR, ICON_DIR, IPA_DIR, TMP_DIR, new_id, now_iso, store
+from .store import DATA_DIR, ICON_DIR, IPA_DIR, TMP_DIR, clear_tmp, new_id, now_iso, store
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)   # it logs whole URLs, and GitHub's download links are signed
@@ -50,11 +50,12 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 async def lifespan(_app):
     if not ADMIN_PASSWORD:
         logging.warning("ADMIN_PASSWORD is not set: the dashboard will refuse every login.")
+    clear_tmp()
     store.migrate()
     uploads.prune()
-    appstore.cleanup()
+    appstore.reset()
     builds.resume_unfinished()
-    asyncio.get_running_loop().run_in_executor(None, ingest_mod.backfill_ipa_icons)
+    asyncio.get_running_loop().run_in_executor(None, backfill_ipa_icons)
     tasks = [asyncio.create_task(upstream.loop()), asyncio.create_task(uploads.prune_loop())]
     yield
     for t in tasks:
@@ -83,8 +84,21 @@ def _client(request: Request) -> str:
 def _locked_out(ip: str) -> bool:
     now = time.monotonic()
     recent = [t for t in _failures.get(ip, []) if now - t < FAIL_WINDOW]
-    _failures[ip] = recent
+    if recent:
+        _failures[ip] = recent
+    else:
+        _failures.pop(ip, None)
     return len(recent) >= FAIL_LIMIT
+
+
+def _password_ok(ip: str, user: str, password: str) -> bool:
+    """Check a sign-in. A wrong one counts towards locking that address out."""
+    if ADMIN_PASSWORD and _same(user, ADMIN_USER) and _same(password, ADMIN_PASSWORD):
+        _failures.pop(ip, None)
+        return True
+    _failures.setdefault(ip, []).append(time.monotonic())
+    logging.warning("Wrong dashboard password from %s", ip)
+    return False
 
 
 def _from_other_site(request: Request) -> bool:
@@ -100,6 +114,11 @@ def _from_other_site(request: Request) -> bool:
     if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
         return True
     return request.headers.get("x-sidestash") != "1"
+
+
+def _refuse_other_sites(request: Request) -> None:
+    if _from_other_site(request):
+        raise HTTPException(403, "Changes are only accepted from the Sidestash dashboard.")
 
 
 # Signing in sets a cookie holding an expiry time and a signature over it. The
@@ -139,9 +158,7 @@ def require_admin(request: Request):
     if auth.startswith("Bearer ") and ADMIN_TOKEN and _same(auth[7:], ADMIN_TOKEN):
         return
     if _signed_in(request):
-        if _from_other_site(request):
-            raise HTTPException(403, "Changes are only accepted from the Sidestash dashboard.")
-        return
+        return _refuse_other_sites(request)
     ip = _client(request)
     if _locked_out(ip):
         raise HTTPException(429, "Too many wrong passwords. Try again in 15 minutes.")
@@ -152,13 +169,8 @@ def require_admin(request: Request):
             user, _, pw = base64.b64decode(auth[6:]).decode().partition(":")
         except Exception:
             user = pw = ""
-        if _same(user, ADMIN_USER) and _same(pw, ADMIN_PASSWORD):
-            _failures.pop(ip, None)
-            if _from_other_site(request):
-                raise HTTPException(403, "Changes are only accepted from the Sidestash dashboard.")
-            return
-        _failures.setdefault(ip, []).append(time.monotonic())
-        logging.warning("Wrong dashboard password from %s", ip)
+        if _password_ok(ip, user, pw):
+            return _refuse_other_sites(request)
     raise HTTPException(401, "Sign in required")
 
 
@@ -170,11 +182,60 @@ def require_dashboard(request: Request):
     require_admin(request)
     if request.headers.get("authorization", "").startswith("Bearer ") and not _signed_in(request):
         raise HTTPException(403, "The upload token can't be used for this. Sign in to the dashboard.")
-    if _from_other_site(request):      # require_admin skips this when the upload token came along
-        raise HTTPException(403, "Changes are only accepted from the Sidestash dashboard.")
+    _refuse_other_sites(request)      # require_admin skips this when the upload token came along
 
 
-dashboard = Depends(require_dashboard)
+def require_appstore(request: Request):
+    require_dashboard(request)
+    if not appstore.configured():
+        raise HTTPException(404)
+
+
+appstore_dashboard = Depends(require_appstore)
+
+
+# ---------------- shared by the routes below ----------------
+
+def _app(bundle_id: str) -> dict:
+    app_ = store.data["apps"].get(bundle_id)
+    if not app_:
+        raise HTTPException(404)
+    return app_
+
+
+def _version(vid: str) -> dict:
+    v = store.find_version(vid)
+    if not v:
+        raise HTTPException(404)
+    return v
+
+
+def _repo(value, label: str) -> str:
+    """owner/name from what was typed, which may be the repo's whole address."""
+    repo = str(value or "").strip().removeprefix("https://github.com/").strip("/")
+    if repo and not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise HTTPException(400, f"{label} should look like owner/name.")
+    return repo
+
+
+async def _save_image(file: UploadFile, name: str, label: str, limit: int | None = None) -> str:
+    """Keep an uploaded image with the app icons, which /icons/ serves publicly. Returns its address."""
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        raise HTTPException(400, f"{label} must be PNG, JPEG or WebP.")
+    data = await file.read()
+    if limit and len(data) > limit:
+        raise HTTPException(400, f"Keep images under {limit >> 20} MB; store apps show them at phone size.")
+    name = f"{name}-{new_id()}{ext}"
+    (ICON_DIR / name).write_bytes(data)
+    return f"/icons/{name}"
+
+
+def page(name: str, headers: dict) -> HTMLResponse:
+    """One of our pages, with the styles it shares put in where it says /* @include x.css */."""
+    html = re.sub(r"/\* @include ([\w-]+\.css) \*/", lambda m: (STATIC / m[1]).read_text("utf-8"),
+                  (STATIC / name).read_text("utf-8"))
+    return HTMLResponse(html, headers=headers)
 
 
 def base_url(request: Request) -> str:
@@ -183,9 +244,15 @@ def base_url(request: Request) -> str:
 
 async def save_upload(upload: UploadFile) -> Path:
     tmp = TMP_DIR / f"{new_id()}.part"
-    with open(tmp, "wb") as f:
-        while chunk := await upload.read(1 << 20):
-            f.write(chunk)
+
+    def write():
+        with open(tmp, "wb") as f:
+            shutil.copyfileobj(upload.file, f, 1 << 20)
+    try:
+        await asyncio.to_thread(write)   # large: other requests carry on meanwhile
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return tmp
 
 
@@ -229,7 +296,7 @@ def landing(request: Request):
     """
     vary = {"Vary": "Accept", "Cache-Control": "no-cache"}   # one URL, two answers: tell caches
     if "text/html" in request.headers.get("accept", ""):
-        return FileResponse(STATIC / "index.html", headers=vary)
+        return page("index.html", vary)
     return source_response(request, vary)
 
 
@@ -278,8 +345,7 @@ def font(filename: str):
     path = (FONT_DIR / filename).resolve()
     if not path.is_relative_to(FONT_DIR.resolve()) or not path.is_file() or path.suffix != ".woff2":
         raise HTTPException(404)
-    return FileResponse(path, media_type="font/woff2",
-                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+    return FileResponse(path, media_type="font/woff2", headers=FOREVER)
 
 
 @app.api_route("/base/{token}/{filename}", methods=["GET", "HEAD"])
@@ -301,7 +367,7 @@ def uploaded_ipa(token: str, filename: str, request: Request):
 def admin_page(request: Request):
     if not _signed_in(request):
         return RedirectResponse("/login", 303)
-    return FileResponse(STATIC / "admin.html", headers={"Cache-Control": "no-store"})
+    return page("admin.html", {"Cache-Control": "no-store"})
 
 
 @app.get("/admin/")
@@ -313,7 +379,7 @@ def admin_slash():
 def login_page(request: Request):
     if _signed_in(request):
         return RedirectResponse("/admin", 303)
-    return FileResponse(STATIC / "login.html", headers={"Cache-Control": "no-store"})
+    return page("login.html", {"Cache-Control": "no-store"})
 
 
 @app.get("/unlock")
@@ -323,7 +389,7 @@ def unlock_page(request: Request):
         return RedirectResponse("/login", 303)
     if not appstore.configured():
         return RedirectResponse("/admin", 303)
-    return FileResponse(STATIC / "unlock.html", headers={"Cache-Control": "no-store"})
+    return page("unlock.html", {"Cache-Control": "no-store"})
 
 
 @app.post("/login")
@@ -335,11 +401,8 @@ def login(request: Request, username: str = Form(""), password: str = Form("")):
     ip = _client(request)
     if _locked_out(ip):
         return RedirectResponse("/login?error=locked", 303)
-    if not (ADMIN_PASSWORD and _same(username, ADMIN_USER) and _same(password, ADMIN_PASSWORD)):
-        _failures.setdefault(ip, []).append(time.monotonic())
-        logging.warning("Wrong dashboard password from %s", ip)
+    if not _password_ok(ip, username, password):
         return RedirectResponse("/login?error=wrong", 303)
-    _failures.pop(ip, None)
     r = RedirectResponse("/admin", 303)
     r.set_cookie(SESSION_COOKIE, _new_session(), max_age=SESSION_DAYS * 86400, path="/",
                  httponly=True, samesite="strict", secure=request.url.scheme == "https")
@@ -397,14 +460,12 @@ async def upload_for_build(request: Request, file: UploadFile = File(...)):
     tmp = await save_upload(file)
     try:
         meta = await asyncio.to_thread(inspect_ipa, tmp)
+        uploads.prune()
+        u = uploads.add(tmp, file.filename, meta)
     except IPAError as e:
-        tmp.unlink(missing_ok=True)
         raise HTTPException(400, str(e))
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
-    uploads.prune()
-    u = uploads.add(tmp, file.filename, meta)
+    finally:
+        tmp.unlink(missing_ok=True)   # already moved away if it worked
     return {**u, "url": uploads.link(base_url(request), u)}
 
 
@@ -417,29 +478,13 @@ def delete_upload(uid: str):
 
 # ---- get from App Store (the optional companion container) ----
 
-def _appstore_bundle(app_id) -> str:
-    if not appstore.configured():
-        raise HTTPException(404)
-    app_ = store.data["apps"].get(app_id) if isinstance(app_id, str) else None
-    if not app_:
-        raise HTTPException(404)
-    try:
-        return appstore.bundle_for(app_)
-    except appstore.AppStoreError as e:
-        raise HTTPException(400, str(e))
-
-
-@app.get("/api/appstore/status", dependencies=[dashboard])
+@app.get("/api/appstore/status", dependencies=[appstore_dashboard])
 async def appstore_status():
-    if not appstore.configured():
-        raise HTTPException(404)
     return await appstore.status()
 
 
-@app.post("/api/appstore/unlock", dependencies=[dashboard])
+@app.post("/api/appstore/unlock", dependencies=[appstore_dashboard])
 async def appstore_unlock(request: Request):
-    if not appstore.configured():
-        raise HTTPException(404)
     try:
         passphrase = (await request.json())["passphrase"]
         if not isinstance(passphrase, str) or not passphrase.encode():
@@ -455,9 +500,12 @@ async def appstore_unlock(request: Request):
     return {"ok": True}
 
 
-@app.get("/api/appstore/versions", dependencies=[dashboard])
+@app.get("/api/appstore/versions", dependencies=[appstore_dashboard])
 async def appstore_versions(app_id: str, before: str | None = None):
-    bundle = _appstore_bundle(app_id)
+    try:
+        bundle = appstore.bundle_for(_app(app_id))
+    except appstore.AppStoreError as e:
+        raise HTTPException(400, str(e))
     if before is not None and not appstore.VERSION.fullmatch(before):
         raise HTTPException(400, "Invalid version.")
     try:
@@ -489,9 +537,7 @@ async def create_app(request: Request):
         raise HTTPException(400, "Enter the base app's bundle ID, like com.example.app.")
     if bundle_id in store.data["apps"]:
         raise HTTPException(409, "That bundle ID is already in the dashboard.")
-    repo = str(body.get("github_repo", "")).strip().removeprefix("https://github.com/").strip("/")
-    if repo and not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
-        raise HTTPException(400, "GitHub repo should look like owner/name.")
+    repo = _repo(body.get("github_repo"), "GitHub repo")
     app_ = store.ensure_app(bundle_id, str(body.get("name", "")).strip())
     app_["github_repo"] = repo or app_.get("github_repo", "")
     if repo and not app_.get("developerName"):
@@ -506,9 +552,7 @@ async def create_app(request: Request):
 
 @app.put("/api/apps/{bundle_id}", dependencies=[admin])
 async def update_app(bundle_id: str, request: Request):
-    app_ = store.data["apps"].get(bundle_id)
-    if not app_:
-        raise HTTPException(404)
+    app_ = _app(bundle_id)
     body = await request.json()
     if "icon_source" in body and body["icon_source"] not in ("ipa", "appstore", "custom"):
         raise HTTPException(400, "Icon must come from the .ipa, the App Store, or a custom image.")
@@ -531,8 +575,7 @@ async def update_app(bundle_id: str, request: Request):
     if app_.get("kind", "tweak") != kind_before:
         # Same versions, new framing: rewrite each version's notes (release matched
         # by the app's version or the tweak's, App Store notes only for tweaks).
-        await asyncio.gather(*(enrich_version(app_, v) for v in store.versions_for(bundle_id)),
-                             return_exceptions=True)
+        await enrich_versions(app_, store.versions_for(bundle_id))
         store.save()
     if store.build_target(app_) != before and builds.GITHUB_TOKEN:
         upstream.refresh_soon()   # the saved fork status was about the old repo
@@ -568,9 +611,7 @@ def delete_app(bundle_id: str, versions: bool = False):
 
 @app.post("/api/apps/{bundle_id}/appstore", dependencies=[admin])
 async def refresh_store(bundle_id: str):
-    app_ = store.data["apps"].get(bundle_id)
-    if not app_:
-        raise HTTPException(404)
+    app_ = _app(bundle_id)
     info = await refresh_appstore(app_)
     if not info:
         raise HTTPException(404, "The App Store has no listing for that bundle ID in the US store.")
@@ -606,29 +647,13 @@ def delete_news(nid: str):
 
 @app.post("/api/news/image", dependencies=[admin])
 async def upload_news_image(file: UploadFile = File(...)):
-    """Images for news items live with the app icons, so /icons/ serves them publicly."""
-    ext = Path(file.filename or "").suffix.lower()
-    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
-        raise HTTPException(400, "Images must be PNG, JPEG or WebP.")
-    data = await file.read()
-    if len(data) > 8 * 1024 * 1024:
-        raise HTTPException(400, "Keep images under 8 MB; store apps show them at phone size.")
-    name = f"news-{new_id()}{ext}"
-    (ICON_DIR / name).write_bytes(data)
-    return {"url": f"/icons/{name}"}
+    return {"url": await _save_image(file, "news", "Images", limit=8 << 20)}
 
 
 @app.post("/api/apps/{bundle_id}/icon", dependencies=[admin])
 async def upload_icon(bundle_id: str, file: UploadFile = File(...)):
-    app_ = store.data["apps"].get(bundle_id)
-    if not app_:
-        raise HTTPException(404)
-    ext = Path(file.filename or "").suffix.lower()
-    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
-        raise HTTPException(400, "Icons must be PNG, JPEG or WebP.")
-    name = f"{slug(bundle_id)}-{new_id()}{ext}"
-    (ICON_DIR / name).write_bytes(await file.read())
-    app_["iconURL"] = f"/icons/{name}"
+    app_ = _app(bundle_id)
+    app_["iconURL"] = await _save_image(file, slug(bundle_id), "Icons")
     app_["icon_source"] = "custom"
     store.save()
     return app_
@@ -642,15 +667,12 @@ async def upload(file: UploadFile = File(...), notes: str = Form("")):
     try:
         return await ingest(tmp, file.filename, custom_notes=notes)
     except (IPAError, ValueError) as e:
-        tmp.unlink(missing_ok=True)
         raise HTTPException(400, str(e))
 
 
 @app.patch("/api/versions/{vid}", dependencies=[admin])
 async def patch_version(vid: str, request: Request):
-    v = store.find_version(vid)
-    if not v:
-        raise HTTPException(404)
+    v = _version(vid)
     body = await request.json()
     for k in ("published", "localizedDescription", "custom_notes", "tweakVersion"):
         if k in body:
@@ -659,33 +681,28 @@ async def patch_version(vid: str, request: Request):
         v["localizedDescription"] = compose_notes(store.data["apps"][v["bundleIdentifier"]], v)
     store.save()
     if "published" in body:   # the newest published version may have changed, and its icon with it
-        await asyncio.to_thread(ingest_mod.refresh_ipa_icon, store.data["apps"][v["bundleIdentifier"]])
+        await asyncio.to_thread(refresh_ipa_icon, store.data["apps"][v["bundleIdentifier"]])
     return v
 
 
 @app.post("/api/versions/{vid}/refresh", dependencies=[admin])
 async def refresh_version(vid: str):
-    v = store.find_version(vid)
-    if not v:
-        raise HTTPException(404)
-    await enrich_version(store.data["apps"][v["bundleIdentifier"]], v)
+    v = _version(vid)
+    await enrich_versions(store.data["apps"][v["bundleIdentifier"]], [v])
     store.save()
     return v
 
 
 @app.delete("/api/versions/{vid}", dependencies=[admin])
 def delete_version(vid: str):
-    v = store.find_version(vid)
-    if not v:
-        raise HTTPException(404)
+    v = _version(vid)
     (IPA_DIR / v["file"]).unlink(missing_ok=True)
     store.data["versions"].remove(v)
     store.save()
     app_ = store.data["apps"].get(v["bundleIdentifier"])
     if app_:
-        ingest_mod.refresh_ipa_icon(app_)   # the newest remaining version's icon
+        refresh_ipa_icon(app_)   # the newest remaining version's icon
     return {"ok": True}
-
 
 
 # ---- builds ----
@@ -716,10 +733,8 @@ async def set_build_defaults(request: Request):
     """The build repo and branch apps use unless they name their own.
     "apply_all": true also clears every app's own repo and branch."""
     body = await request.json()
-    repo = str(body.get("repo", "")).strip().removeprefix("https://github.com/").strip("/")
+    repo = _repo(body.get("repo"), "The build repo")
     ref = str(body.get("ref", "")).strip() or "main"
-    if repo and not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
-        raise HTTPException(400, "The build repo should look like owner/name.")
     store.data["build_defaults"] = {"repo": repo, "ref": ref}
     cleared = 0
     if body.get("apply_all"):
@@ -750,9 +765,7 @@ async def update_tools(request: Request):
 @app.post("/api/apps/{bundle_id}/sync", dependencies=[admin])
 async def sync_fork(bundle_id: str):
     """Pull the original repo's changes into your fork's build branch."""
-    app_ = store.data["apps"].get(bundle_id)
-    if not app_:
-        raise HTTPException(404)
+    app_ = _app(bundle_id)
     try:
         return await upstream.sync_fork(app_)
     except upstream.SyncError as e:
@@ -762,9 +775,7 @@ async def sync_fork(bundle_id: str):
 @app.post("/api/apps/{bundle_id}/workflow", dependencies=[admin])
 async def load_workflow(bundle_id: str):
     """Read the inputs the fork's workflow accepts, so the dashboard can show them."""
-    app_ = store.data["apps"].get(bundle_id)
-    if not app_:
-        raise HTTPException(404)
+    app_ = _app(bundle_id)
     cfg = app_.setdefault("build", {})
     (fork, ref), wf = store.build_target(app_), cfg.get("workflow", "")
     try:
