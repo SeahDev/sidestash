@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from starlette.background import BackgroundTask
 
-from . import builds, news, shots, tools, upstream, uploads, workflow
+from . import appstore, builds, news, shots, tools, upstream, uploads, workflow
 from .enrich import compose_notes
 from . import ingest as ingest_mod
 from .ingest import enrich_version, ingest, refresh_appstore, slug
@@ -39,12 +39,14 @@ async def lifespan(_app):
         logging.warning("ADMIN_PASSWORD is not set: the dashboard will refuse every login.")
     store.migrate()
     uploads.prune()
+    appstore.cleanup()
     builds.resume_unfinished()
     asyncio.get_running_loop().run_in_executor(None, ingest_mod.backfill_ipa_icons)
     tasks = [asyncio.create_task(upstream.loop()), asyncio.create_task(uploads.prune_loop())]
     yield
     for t in tasks:
         t.cancel()
+    await appstore.shutdown()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -326,6 +328,7 @@ def state(request: Request):
     data["github_ready"] = bool(builds.GITHUB_TOKEN)
     data["public_reachable"] = uploads.reachable_from_internet(base)
     data["categories"] = CATEGORIES
+    data["appstore_ready"] = appstore.configured()   # no call to the companion here
     for a in data["apps"].values():
         # what "Automatic" resolves to: the App Store's category, mapped
         a["category_auto"] = app_category({**a, "category": ""})
@@ -361,6 +364,67 @@ async def upload_for_build(request: Request, file: UploadFile = File(...)):
 @app.delete("/api/uploads/{uid}", dependencies=[admin])
 def delete_upload(uid: str):
     if not uploads.remove(uid):
+        raise HTTPException(404)
+    return {"ok": True}
+
+
+# ---- get from App Store (the optional companion container) ----
+
+def _appstore_bundle(app_id) -> str:
+    if not appstore.configured():
+        raise HTTPException(404)
+    app_ = store.data["apps"].get(app_id) if isinstance(app_id, str) else None
+    if not app_:
+        raise HTTPException(404)
+    try:
+        return appstore.bundle_for(app_)
+    except appstore.AppStoreError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/appstore/status", dependencies=[admin])
+async def appstore_status():
+    if not appstore.configured():
+        raise HTTPException(404)
+    return await appstore.status()
+
+
+@app.get("/api/appstore/versions", dependencies=[admin])
+async def appstore_versions(app_id: str, before: str | None = None):
+    bundle = _appstore_bundle(app_id)
+    if before is not None and not appstore.VERSION.fullmatch(before):
+        raise HTTPException(400, "Invalid version.")
+    try:
+        return await appstore.versions(bundle, before)
+    except appstore.AppStoreError as e:
+        raise HTTPException(502, str(e))   # never 401: the dashboard would sign you out
+
+
+@app.post("/api/appstore/fetch", status_code=202, dependencies=[admin])
+async def appstore_fetch(request: Request):
+    body = await request.json()
+    bundle = _appstore_bundle(body.get("app_id"))
+    version = body.get("version_id") or None
+    if version is not None and not (isinstance(version, str) and appstore.VERSION.fullmatch(version)):
+        raise HTTPException(400, "Invalid version.")
+    try:
+        job = appstore.start(bundle, version, body.get("acquire") is True, base_url(request))
+    except appstore.AppStoreError as e:
+        raise HTTPException(409, str(e))
+    return appstore.view(job)
+
+
+@app.get("/api/appstore/jobs/{job_id}", dependencies=[admin])
+async def appstore_job(job_id: str):
+    job = appstore.find(job_id)
+    if not job:
+        raise HTTPException(404, "Sidestash restarted or dropped this download. Try again.")
+    return appstore.view(job)
+
+
+@app.delete("/api/appstore/jobs/{job_id}", dependencies=[admin])
+async def appstore_cancel(job_id: str):
+    if not await appstore.cancel(job_id):
         raise HTTPException(404)
     return {"ok": True}
 
