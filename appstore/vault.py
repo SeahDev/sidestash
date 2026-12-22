@@ -22,7 +22,9 @@ MIN_PASSPHRASE = 12
 
 
 class VaultError(Exception):
-    pass
+    def __init__(self, message: str, code: str = "vault"):
+        self.code = code        # what Sidestash gets instead of the message
+        super().__init__(message)
 
 
 def derive(passphrase: str, salt: bytes) -> bytes:
@@ -109,8 +111,8 @@ class Vault:
                 raise VaultError("The vault file is damaged.")
             blob = self.path.read_bytes()
         except FileNotFoundError:
-            raise VaultError("There's no vault yet. Run 'appstore setup' first.") from None
-        wrong = VaultError("Wrong passphrase, or the vault file is damaged.")
+            raise VaultError("There's no vault yet. Run 'appstore setup' first.", "no_vault") from None
+        wrong = VaultError("Wrong passphrase, or the vault file is damaged.", "wrong_passphrase")
         if len(blob) <= HEADER or not blob.startswith(MAGIC):
             raise wrong
         header, body = blob[:HEADER], blob[HEADER:]

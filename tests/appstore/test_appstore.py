@@ -163,6 +163,70 @@ class ServiceTests(Base):
         s = self.ready(); s.lock()
         with mock.patch.object(service_mod, "in_memory", lambda f: False), self.assertRaises(VaultError): s.unlock(PASS)
 
+    def test_locks_itself_when_the_time_is_up(self):
+        s = self.ready(); s.auto_lock(); self.assertEqual(s.state(), "ready")
+        s.unlock("anything"); s.lock_at = time.monotonic() - 1       # an unlock while open adds no time
+        self.assertEqual(s.state(), "locked")
+        for start in (lambda: s.fetch("a.b", None, False), lambda: s.versions("a.b", None)):
+            with self.assertRaises(ToolError): start()
+        with self.assertRaises(VaultError): s.login_begin()
+        with s.slot: s.auto_lock(); self.assertTrue(s.vault.unlocked)  # waits for what's running
+        s.job = {"id": "x", "state": "ready"}; s.auto_lock(); self.assertTrue(s.vault.unlocked); s.job = None
+        with self.assertRaises(VaultError): s.unlock("nope nope nope")
+        self.assertEqual(s.state(), "locked"); s.unlock(PASS); self.assertEqual(s.state(), "ready")
+        s.lock_at = 0; s.auto_lock()
+        self.assertIsNone(s.vault._key); self.assertEqual(list(s.home.iterdir()), []); self.assertFalse(s.slot.locked())
+        s.unlock(PASS); self.assertGreater(s.lock_at, time.monotonic() + 3000)
+        s.lock_after = 0; s.lock_at = 0; s.auto_lock(); self.assertEqual(s.state(), "ready")
+
+    def test_download_outlives_the_time_limit(self):
+        s = self.ready(); real = tools.ipatool
+        def running(*a): s.lock_at = 0; s.auto_lock(); self.assertTrue(s.vault.unlocked); return real(*a)
+        with mock.patch.object(tools, "ipatool", running): job = self.finish(s, s.fetch("a.b", None, False))
+        self.assertEqual((job["state"], s.state()), ("ready", "locked")); s.auto_lock(); self.assertTrue(s.file(job["id"]).is_file())
+        s.remove(job["id"]); s.auto_lock(); self.assertFalse(s.vault.unlocked)
+
+    def test_version_lookup_stops_when_the_time_is_up(self):
+        s = self.ready(); real, calls = tools.ipatool, []
+        def slow(args, *a):
+            calls.append(args[0]); r = real(args, *a)
+            if len(calls) == 2: s.lock_at = 0
+            return r
+        with mock.patch.object(tools, "ipatool", slow):
+            s.versions("a.b", None)
+            for _ in range(100):
+                if not s.slot.locked(): break
+                time.sleep(0.05)
+        self.assertEqual(calls, ["list-versions", "get-version-metadata"]); self.assertEqual(s.version_errors, {})
+        s.auto_lock(); self.assertFalse(s.vault.unlocked)
+        s.unlock(PASS); s.ids.clear(); take = s._take
+        def late(*a): take(*a); s.lock_at = 0
+        with mock.patch.object(s, "_take", late), self.assertRaises(ToolError): s.versions("a.b", None)
+        self.assertFalse(s.slot.locked()); self.assertIsNone(s.loading)
+
+    def test_nothing_starts_if_the_time_runs_out_during_the_backup(self):
+        s = self.ready(); before = (s.home / ".ipatool/account").read_text(); real = service_mod.shutil.copytree
+        def slow(*a, **k): real(*a, **k); s.lock_at = 0
+        with mock.patch.object(service_mod.shutil, "copytree", slow), mock.patch.object(tools, "ipatool") as launched:
+            job = self.finish(s, s.fetch("a.b", None, False))
+        launched.assert_not_called(); self.assertEqual(job["error"]["code"], "locked")
+        self.assertEqual((s.home / ".ipatool/account").read_text(), before)
+
+    def test_failed_cleanup_is_tried_again(self):
+        s = self.ready(); s.lock_at = 0
+        with mock.patch.object(vault_mod.shutil, "rmtree", side_effect=OSError), mock.patch.object(Path, "unlink", side_effect=OSError):
+            s.auto_lock(); self.assertTrue(s.unclean); self.assertTrue(list(s.home.iterdir()))
+            with self.assertRaises(VaultError): s.unlock(PASS)
+            self.assertEqual((s.state(), s.wrong), ("locked", 0))
+        s.auto_lock(); self.assertFalse(s.unclean); self.assertEqual(list(s.home.iterdir()), [])
+        s.unclean = True; s.unlock(PASS); s.auto_lock(); self.assertEqual(s.state(), "ready")
+
+    def test_auto_lock_keeps_the_reason_a_download_failed(self):
+        s = self.ready(); s.job = {"id": "x", "state": "failed", "error": {"code": "needs_login"}}; s.lock_at = 0
+        s.auto_lock(); self.assertFalse(s.vault.unlocked); self.assertEqual(s.find("x")["error"]["code"], "needs_login")
+        s.unlock(PASS); self.assertIsNotNone(s.find("x")); s.lock(); self.assertIsNone(s.job)
+        s.job = {"id": "x", "state": "failed", "error": None}; s.unclean = True; s.unlock(PASS); self.assertIsNotNone(s.find("x"))
+
     def test_failed_login_keeps_session(self):
         s = self.ready(); before = (s.home / ".ipatool/cookies").read_text()
         self.login(s, ok=False)
@@ -302,7 +366,7 @@ class ApiTests(Base):
         s = self.ready(); c = TestClient(make_app(s, TOKEN)); ok = {"Authorization": "Bearer " + TOKEN}
         self.assertEqual(c.get("/healthz").json(), {"ok": True})
         for h in ({}, {"Authorization": "Bearer nope"}, {"Authorization": TOKEN}):
-            for m, u in (("GET", "/status"), ("GET", "/versions?bundle_id=a.b"), ("POST", "/fetch"), ("GET", "/jobs/x"), ("GET", "/jobs/x/ipa"), ("DELETE", "/jobs/x")):
+            for m, u in (("GET", "/status"), ("POST", "/unlock"), ("GET", "/versions?bundle_id=a.b"), ("POST", "/fetch"), ("GET", "/jobs/x"), ("GET", "/jobs/x/ipa"), ("DELETE", "/jobs/x")):
                 self.assertEqual(c.request(m, u, headers=h).status_code, 401, u)
         for body in ({"bundle_id": "--purchase"}, {"bundle_id": "a b"}, {"bundle_id": "a.b\n"}, {"bundle_id": "a.b", "version_id": "1;2"}, {}):
             self.assertEqual(c.post("/fetch", json=body, headers=ok).status_code, 422, body)
@@ -312,6 +376,19 @@ class ApiTests(Base):
         self.assertEqual(c.get(u, headers=ok).json()["state"], "ready"); self.assertEqual(c.get(u + "/ipa", headers=ok).content[:2], b"PK")
         c.delete(u, headers=ok); self.assertEqual(c.get(u, headers=ok).status_code, 404); self.assertEqual(list(s.work.iterdir()), [])
         s.lock(); self.assertEqual(c.post("/fetch", json={"bundle_id": "a.b"}, headers=ok).status_code, 423)
+
+    def test_unlock(self):
+        s = self.ready(); s.lock(); c = TestClient(make_app(s, TOKEN), headers={"Authorization": "Bearer " + TOKEN})
+        go = lambda p: c.post("/unlock", json={"passphrase": p})
+        for bad in ("", "x" * 1025, 5, None): self.assertEqual(go(bad).status_code, 422)
+        r = c.post("/unlock", content=b'{"passphrase": "hush\\ud800"}', headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 422); self.assertNotIn("hush", r.text)
+        with mock.patch.object(s, "unlock", side_effect=RuntimeError(PASS)), self.assertLogs("appstore", "ERROR") as logs: r = go(PASS)
+        self.assertEqual(r.json()["error"]["code"], "failed"); self.assertNotIn(PASS, r.text + "".join(logs.output))
+        with s.slot: self.assertEqual((go(PASS).status_code, go(PASS).json()["error"]["code"]), (409, "busy"))
+        for _ in range(5): r = go("nope nope nope"); self.assertEqual(r.status_code, 409); self.assertEqual(r.json()["error"]["code"], "wrong_passphrase"); self.assertNotIn("nope", r.text)
+        self.assertEqual(go(PASS).json()["error"]["code"], "too_many_tries"); self.assertEqual(s.state(), "locked")
+        s.retry_at = 0; self.assertEqual(go(PASS).json()["state"], "ready"); self.assertEqual(go(PASS).status_code, 200)
 
 
 class ConsoleTests(Base):

@@ -2,7 +2,8 @@
 
 Sidestash never holds the Apple login. It asks the companion for a status, a
 version list or one decrypted IPA, checks that file again itself, and puts it
-behind the same secret link Upload .ipa makes. Blank settings turn this off.
+behind the same secret link Upload .ipa makes. It can pass on the vault's
+passphrase to unlock it, and never keeps or logs it. Blank settings turn this off.
 
 One fetch runs at a time and its state is only in memory: after a restart the
 dashboard is told to start again.
@@ -56,6 +57,17 @@ MESSAGES = {
     "cancelled": "Cancelled.",
     "failed": "Something went wrong. Use Upload .ipa for now.",
 }
+
+# What unlocking says. The container's own text isn't shown: it was just handed the passphrase.
+UNLOCK_MESSAGES = {
+    "wrong_passphrase": "Wrong passphrase, or the vault file is damaged.",
+    "too_many_tries": "Too many wrong tries. Wait a minute and try again.",
+    "not_in_memory": "The App Store container's /run/appstore isn't a tmpfs mount, so the vault stays locked. Check its extra parameters.",
+    "busy": "The App Store container is busy with something else. Try again in a moment.",
+    **{k: MESSAGES[k] for k in ("no_vault", "unreachable", "token")},
+}
+UNLOCK_FAILED = ("Couldn't unlock it from here. Update both containers, or open the App Store container's "
+                 "Console and run: appstore unlock")
 
 _job: dict | None = None
 _task: asyncio.Task | None = None
@@ -119,6 +131,14 @@ async def status() -> dict:
         return {"state": "unreachable", "message": str(e), "running": running}
     return {"state": state, "message": "" if state == "ready" else MESSAGES.get(state, MESSAGES["failed"]),
             "running": running}
+
+
+async def unlock(passphrase: str) -> None:
+    try:
+        async with _client() as client:
+            await _call(client, "POST", "/unlock", json={"passphrase": passphrase})
+    except AppStoreError as e:
+        raise AppStoreError(e.code, UNLOCK_MESSAGES.get(e.code, UNLOCK_FAILED)) from None
 
 
 def bundle_for(app: dict) -> str:

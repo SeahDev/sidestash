@@ -170,6 +170,8 @@ def require_dashboard(request: Request):
     require_admin(request)
     if request.headers.get("authorization", "").startswith("Bearer ") and not _signed_in(request):
         raise HTTPException(403, "The upload token can't be used for this. Sign in to the dashboard.")
+    if _from_other_site(request):      # require_admin skips this when the upload token came along
+        raise HTTPException(403, "Changes are only accepted from the Sidestash dashboard.")
 
 
 dashboard = Depends(require_dashboard)
@@ -314,6 +316,16 @@ def login_page(request: Request):
     return FileResponse(STATIC / "login.html", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/unlock")
+def unlock_page(request: Request):
+    """A page of its own, so a password manager sees one plain form and fills the right entry."""
+    if not _signed_in(request):
+        return RedirectResponse("/login", 303)
+    if not appstore.configured():
+        return RedirectResponse("/admin", 303)
+    return FileResponse(STATIC / "unlock.html", headers={"Cache-Control": "no-store"})
+
+
 @app.post("/login")
 def login(request: Request, username: str = Form(""), password: str = Form("")):
     """A plain form post, so password managers offer to fill and save it."""
@@ -410,6 +422,25 @@ async def appstore_status():
     if not appstore.configured():
         raise HTTPException(404)
     return await appstore.status()
+
+
+@app.post("/api/appstore/unlock", dependencies=[dashboard])
+async def appstore_unlock(request: Request):
+    if not appstore.configured():
+        raise HTTPException(404)
+    try:
+        passphrase = (await request.json())["passphrase"]
+        if not isinstance(passphrase, str) or not passphrase.encode():
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(400, "Type the passphrase.") from None
+    if len(passphrase) > 1024:         # the container's limit too
+        raise HTTPException(400, "A passphrase this long only works in the App Store container's Console: appstore unlock")
+    try:
+        await appstore.unlock(passphrase)
+    except appstore.AppStoreError as e:
+        raise HTTPException(409, str(e))   # never 401: the dashboard would sign you out
+    return {"ok": True}
 
 
 @app.get("/api/appstore/versions", dependencies=[dashboard])

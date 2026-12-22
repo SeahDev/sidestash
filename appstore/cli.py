@@ -16,7 +16,7 @@ HELP = """Usage: appstore <command>
   setup         Choose a passphrase and create the encrypted vault
   import-model  Read an UnfairPlay file from standard input
   login         Sign in to your Apple account
-  unlock        Open the vault (needed after every restart)
+  unlock        Open the vault (it locks after an hour, and after every restart)
   lock          Close the vault now
   status        Show what's set up
   forget        Delete the vault, with the login and UnfairPlay file in it"""

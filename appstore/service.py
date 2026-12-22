@@ -41,7 +41,8 @@ def mac() -> str:
 
 
 class Service:
-    def __init__(self, data: Path, run: Path):
+    def __init__(self, data: Path, run: Path, lock_after: float = 3600):
+        self.lock_after, self.lock_at = lock_after, 0.0     # seconds open per unlock; 0 means no limit
         self.data, self.run, self.work = data, run, data / "work"
         self.home, self.login_home, self.backup = run / "vault", run / "login", run / "backup"
         for d in (self.work, self.home, self.login_home, self.backup):
@@ -62,6 +63,7 @@ class Service:
         except (FileNotFoundError, ValueError):
             self.names = {}
         self.wrong, self.retry_at = 0, 0.0
+        self.unclean = False        # something unlocked couldn't be deleted yet; auto_lock tries again
 
     # ---------------- vault ----------------
 
@@ -74,10 +76,13 @@ class Service:
     def _set_meta(self, **kw) -> None:
         write_private(self.home / "meta.json", json.dumps({**self._meta(), **kw}).encode())
 
+    def _time_up(self) -> bool:
+        return self.vault.unlocked and bool(self.lock_after) and time.monotonic() >= self.lock_at
+
     def state(self) -> str:
         if not self.vault.exists:
             return "no_vault"
-        if not self.vault.unlocked:
+        if not self.vault.unlocked or self._time_up():      # time's up: nothing new may start
             return "locked"
         if not (self.home / "model.bin").exists():
             return "needs_model"
@@ -102,7 +107,7 @@ class Service:
             self._take()
 
     def _need_unlocked(self) -> None:
-        if not self.vault.unlocked:
+        if not self.vault.unlocked or self._time_up():
             raise VaultError("The vault is locked. Run 'appstore unlock' first." if self.vault.exists
                              else "There's no vault yet. Run 'appstore setup' first.")
 
@@ -110,25 +115,29 @@ class Service:
         self._take()
         try:
             self._only_memory()
+            self._finish_cleaning()
             self.vault.create(passphrase, {"keyring-pass": secrets.token_hex(32).encode()})
+            self.lock_at = time.monotonic() + self.lock_after
         finally:
             self.slot.release()
 
     def _only_memory(self) -> None:
         if not in_memory(self.home):
-            raise VaultError("/run/appstore isn't a tmpfs mount, so the vault stays locked. Check the container's extra parameters.")
+            raise VaultError("/run/appstore isn't a tmpfs mount, so the vault stays locked. Check the container's extra parameters.", "not_in_memory")
 
     def unlock(self, passphrase: str) -> None:
         self._take()
         try:
-            if self.vault.unlocked:
-                return
+            if self.vault.unlocked and not self._time_up():
+                return              # and no extra time: the passphrase wasn't checked
             self._only_memory()
+            self._finish_cleaning()
             if time.monotonic() < self.retry_at:
-                raise VaultError("Too many wrong tries. Wait a minute and try again.")
+                raise VaultError("Too many wrong tries. Wait a minute and try again.", "too_many_tries")
             try:
                 self.vault.unlock(passphrase)
                 self.wrong = 0
+                self.lock_at = time.monotonic() + self.lock_after
             except VaultError:
                 self.wrong += 1
                 if self.wrong >= TRIES:
@@ -145,6 +154,20 @@ class Service:
         finally:
             self.slot.release()
 
+    def auto_lock(self) -> None:
+        """Lock once the time is up, after any running or uncollected download.
+        Also finishes a clean-up that failed earlier."""
+        due = lambda: self._time_up() or self.unclean
+        if not due() or not self.slot.acquire(blocking=False):
+            return
+        try:
+            if due() and not (self.job and self.job["state"] == "ready"):
+                self._wipe(self.vault.lock, keep_failure=True)
+        except VaultError as e:
+            log.error("%s", e)
+        finally:
+            self.slot.release()
+
     def forget(self) -> None:
         self.cancel.set()
         self._take(30)
@@ -153,10 +176,16 @@ class Service:
         finally:
             self.slot.release()
 
-    def _wipe(self, close) -> None:
+    def _finish_cleaning(self) -> None:
+        """Before opening the vault: nothing may be left that a later clean-up would still be after."""
+        if self.unclean:
+            self._wipe(self.vault.lock, keep_failure=True)
+
+    def _wipe(self, close, keep_failure: bool = False) -> None:
         """Close the vault and clear every folder a secret or an app could be left in."""
         with self.job_lock:
-            self.job = None
+            if not (keep_failure and self.job and self.job["state"] == "failed"):   # Sidestash may still ask why
+                self.job = None
         failed = False
         for step in (close, *(lambda d=d: empty(d) for d in (self.login_home, self.backup, self.work))):
             try:
@@ -164,6 +193,7 @@ class Service:
             except OSError as e:
                 log.error("couldn't clear everything (%s)", type(e).__name__)
                 failed = True
+        self.unclean = failed
         if failed and close == self.vault.forget and self.vault.exists:
             raise VaultError("The vault is closed, but its file couldn't be deleted. Check the data folder's permissions, then run 'appstore forget' again.")
         if failed:
@@ -254,6 +284,8 @@ class Service:
             shutil.rmtree(old, ignore_errors=True)
             raise
         try:
+            if self._time_up():     # checked last, so nothing starts once the vault counts as locked
+                raise ToolError("locked")
             result = tools.ipatool(args, self.home, timeout, self.cancel)
             if not self._whole(live, old):
                 raise ToolError("failed")
@@ -305,6 +337,7 @@ class Service:
             self._take()
             self.loading = bundle
             try:
+                self._need_ready()
                 threading.Thread(target=self._load, args=(bundle, None if not fresh else page), daemon=True).start()
             except BaseException:
                 self.loading = None
@@ -332,7 +365,7 @@ class Service:
             tmp.write_text(json.dumps(self.names))
             tmp.replace(self.names_path)
         except ToolError as e:
-            if e.code != "cancelled":
+            if e.code not in ("cancelled", "locked"):
                 self.version_errors[bundle] = e.code
         except Exception as e:
             log.error("version lookup failed (%s)", type(e).__name__)

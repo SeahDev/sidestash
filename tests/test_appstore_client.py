@@ -133,6 +133,65 @@ class AppStoreTests(unittest.TestCase):
         self.assertEqual(r.status_code, 502)
         self.assert_rest_works()
 
+    def test_unlock(self):
+        self.fake.state.mode = "locked"
+        unlock = lambda **body: self.call("POST", "/api/appstore/unlock", json=body)
+        r = unlock(passphrase="not this one!!")
+        self.assertEqual((r.status_code, r.json()["detail"]), (409, "Wrong passphrase, or the vault file is damaged."))
+        for bad in ({}, {"passphrase": ""}, {"passphrase": 5}, {"passphrase": "x" * 1025}):
+            self.assertEqual(unlock(**bad).status_code, 400, bad)
+        for raw in (b"nope", b"[]", b'{"passphrase": "\\ud800"}'):
+            self.assertEqual(self.call("POST", "/api/appstore/unlock", content=raw).status_code, 400, raw)
+        self.assertEqual(self.fake.state.log, ["POST /unlock"])
+        self.assertEqual(unlock(passphrase="é" * 1024).status_code, 409)     # characters, not bytes
+        self.assertEqual(self.fake.state.mode, "locked")
+        self.assertEqual(unlock(passphrase=fake.PASSPHRASE).json(), {"ok": True})
+        self.assertEqual(self.call("GET", "/api/appstore/status").json()["state"], "ready")
+        for secret in (fake.PASSPHRASE, "not this one!!"):
+            self.assertNotIn(secret, "".join(self.replies + self.log.lines))
+        self.assert_token_hidden()
+
+    def test_unlock_with_an_older_or_missing_companion(self):
+        old = httpx.MockTransport(lambda _r: httpx.Response(404, json={"detail": "Not Found"}))
+        with patch.object(appstore, "TRANSPORT", old):
+            r = self.call("POST", "/api/appstore/unlock", json={"passphrase": fake.PASSPHRASE})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("Update both containers", r.json()["detail"])
+        with patch.object(appstore, "URL", "http://127.0.0.1:9"), patch.object(appstore, "TRANSPORT", None):
+            r = self.call("POST", "/api/appstore/unlock", json={"passphrase": fake.PASSPHRASE})
+        self.assertIn("can't reach", r.json()["detail"])
+        self.assertNotIn(fake.PASSPHRASE, "".join(self.replies + self.log.lines))
+
+    def test_unlock_never_repeats_what_the_companion_says(self):
+        for code in ("vault", "wrong_passphrase", "failed", fake.PASSPHRASE):
+            echo = httpx.MockTransport(lambda r: httpx.Response(409, json={"error": {"code": code, "message": r.content.decode()}}))
+            with patch.object(appstore, "TRANSPORT", echo):
+                self.assertEqual(self.call("POST", "/api/appstore/unlock", json={"passphrase": fake.PASSPHRASE}).status_code, 409)
+        self.assertNotIn(fake.PASSPHRASE, "".join(self.replies + self.log.lines))
+
+    def test_unlock_only_from_the_dashboard(self):
+        body = {"passphrase": fake.PASSPHRASE}
+        script = TestClient(main.app, headers={"Authorization": "Bearer admin-token"})
+        self.assertEqual(script.post("/api/appstore/unlock", json=body).status_code, 403)
+        other_site = TestClient(main.app, headers={"Authorization": self.AUTH["Authorization"]})
+        self.assertEqual(other_site.post("/api/appstore/unlock", json=body).status_code, 403)
+        both = TestClient(main.app, headers={"Authorization": "Bearer admin-token"}, cookies={main.SESSION_COOKIE: main._new_session()})
+        self.assertEqual(both.post("/api/appstore/unlock", json=body, headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403)
+        self.assertEqual(both.post("/api/appstore/unlock", json=body).status_code, 403)
+        with patch.object(appstore, "URL", ""):
+            self.assertEqual(self.call("POST", "/api/appstore/unlock", json=body).status_code, 404)
+        self.assertEqual(self.fake.state.log, [])
+
+    def test_unlock_page(self):
+        page = lambda c: c.get("/unlock", follow_redirects=False)
+        self.assertEqual(page(TestClient(main.app)).headers["location"], "/login")
+        self.client.cookies.set(main.SESSION_COOKIE, main._new_session())
+        r = page(self.client)
+        self.assertEqual((r.status_code, r.headers["cache-control"]), (200, "no-store"))
+        self.assertIn('autocomplete="current-password"', r.text)
+        with patch.object(appstore, "URL", ""):
+            self.assertEqual(page(self.client).headers["location"], "/admin")
+
     def test_versions(self):
         r = self.call("GET", "/api/appstore/versions?app_id=com.example.tweak").json()
         self.assertFalse(r["loading"])
@@ -250,7 +309,7 @@ class AppStoreTests(unittest.TestCase):
 
     def test_signed_out(self):
         signed_out = TestClient(main.app)
-        for method, path in (("GET", "/api/appstore/status"), ("GET", "/api/appstore/versions?app_id=x"),
+        for method, path in (("GET", "/api/appstore/status"), ("POST", "/api/appstore/unlock"), ("GET", "/api/appstore/versions?app_id=x"),
                              ("POST", "/api/appstore/fetch"), ("GET", "/api/appstore/jobs/x"),
                              ("DELETE", "/api/appstore/jobs/x")):
             self.assertEqual(signed_out.request(method, path, json={}).status_code, 401, path)

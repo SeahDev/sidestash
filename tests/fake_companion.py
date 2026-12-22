@@ -3,6 +3,7 @@
     uv run --no-project --python 3.12 --with-requirements requirements.txt \
       python tests/fake_companion.py --state ready --outcome ok
 
+The passphrase that unlocks it is "correct horse battery".
 State: ready, locked, no_vault, needs_model, needs_login.
 Outcome of a fetch: ok, not_owned, wrong_bundle, account_data.
 """
@@ -17,6 +18,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 TOKEN = "fake-token-fake-token-fake-token-fake-token"
+PASSPHRASE = "correct horse battery"
 STAGES = ("downloading", "decrypting", "checking")
 ERRORS = {
     "locked": "The App Store container is locked. Open its console and run: appstore unlock",
@@ -64,6 +66,13 @@ def make_app(state="ready", outcome="ok", delay=3.0, name_delay=1.0, token=TOKEN
     @app.get("/status", dependencies=auth)
     def status():
         return {"state": app.state.mode, "busy": False, "mac_changed": False}
+
+    @app.post("/unlock", dependencies=auth)
+    async def unlock(request: Request):
+        if (await request.json())["passphrase"] != PASSPHRASE:
+            return JSONResponse({"error": {"code": "wrong_passphrase", "message": "Wrong passphrase, or the vault file is damaged."}}, 409)
+        app.state.mode = "ready"
+        return status()
 
     @app.get("/versions", dependencies=auth)
     def versions(bundle_id: str, before: str | None = None):

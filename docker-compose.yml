@@ -33,6 +33,7 @@ services:
       - /tmp:uid=99,gid=100,mode=0700,size=256m
     environment:
       APPSTORE_TOKEN: ${APPSTORE_TOKEN:-}
+      LOCK_AFTER_MINUTES: ${APPSTORE_LOCK_AFTER_MINUTES:-60}   # 0: only locks on a restart
     volumes:
       # Must belong to 99:100. On Unraid, use /mnt/user/appdata/sidestash-appstore
       - ${APPSTORE_DATA_PATH:-appstore-data}:/data

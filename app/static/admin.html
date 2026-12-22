@@ -1135,7 +1135,7 @@ const AS_STEPS = {waiting:"Waiting…", downloading:"Downloading…", decrypting
 const pickerEls = key => $$(`[data-picker="${CSS.escape(key)}"]`);
 const running = p => !!p.job && !["ready","failed"].includes(p.job.state);
 const phaseOf = p => !p.open ? "closed" : running(p) ? "running" : p.job?.state==="ready" ? "done"
-  : p.status && p.status.state!=="ready" ? "blocked" : "choose";
+  : p.status?.state==="locked" ? "locked" : p.status && p.status.state!=="ready" ? "blocked" : "choose";
 function forgetFilled(input){
   const el = $("[data-picker]", input.closest(".urlfield"));
   if(el && pickers[el.dataset.picker]) pickers[el.dataset.picker].filled = "";
@@ -1146,6 +1146,8 @@ function pickerShell(key, p, phase){
     <div class="form-actions">${b("cancel","Cancel")}</div></div>`;
   if(phase==="done") return `<div class="callout"><span class="status ok" role="status">Ready. The link is filled in.</span>
     <div class="form-actions">${b("close","Close")}</div></div>`;
+  if(phase==="locked") return `<div class="callout"><span role="status">The App Store container is locked. Unlock it, then come back here.</span>
+    <div class="form-actions"><a class="pill filled" href="/unlock" target="_blank" rel="noopener">Unlock</a>${b("check","Check again")}${b("close","Cancel")}</div></div>`;
   if(phase==="blocked") return `<div class="callout"><span role="status">${esc(p.status.message)}</span>
     <div class="form-actions">${b("check","Check again","filled")}${b("close","Cancel")}</div></div>`;
   return `<div class="callout">
@@ -1167,7 +1169,7 @@ function draw(key){
       const had = el.contains(document.activeElement);
       el.innerHTML = phase==="closed" ? "" : pickerShell(key, p, phase);
       el.dataset.phase = phase;
-      if(had) $("select, button", el)?.focus();
+      if(had) $("select, a, button", el)?.focus();
     }
     if(phase==="running") $("[data-as-step]", el).textContent = AS_STEPS[p.job.state] || AS_STEPS.waiting;
     if(phase!=="choose") return;
@@ -1196,12 +1198,16 @@ function openPicker(key){
   draw(key);
   checkStatus(key);
 }
-async function checkStatus(key){
-  const p = pickers[key];
-  try{ p.status = await api("/api/appstore/status") }
-  catch(e){ p.status = {state:"unreachable", message: e.message} }
+async function checkStatus(key, list=true){
+  const p = pickers[key], asked = p.asked = {}, wasLocked = p.status?.state==="locked";
+  let status;
+  try{ status = await api("/api/appstore/status") }
+  catch(e){ status = {state:"unreachable", message: e.message} }
+  if(p.asked!==asked) return;        // a newer check is on its way
+  p.status = status;
+  if(wasLocked && p.status.state==="ready") p.error = "";   // it said "locked"
   draw(key);
-  if(p.open && p.status.state==="ready") listVersions(key);
+  if(list && p.open && p.status.state==="ready") listVersions(key);
 }
 async function listVersions(key){
   const p = pickers[key];
@@ -1215,7 +1221,11 @@ async function listVersions(key){
     pages.set(before, r.versions); p.loading = r.loading;
     if(r.loading) p.listTimer = setTimeout(()=>listVersions(key), 2000);
     else p.next = r.next;
-  }catch(e){ if(pages!==p.pages) return; p.loading = false; p.listError = e.message }
+  }catch(e){
+    if(pages!==p.pages) return;
+    p.loading = false; p.listError = e.message;
+    checkStatus(key, false);         // it may have locked itself
+  }
   draw(key);
 }
 function closePicker(key){
@@ -1277,7 +1287,7 @@ document.addEventListener("click", async e => {
   if(act==="toggle") return !p?.open ? openPicker(key) : running(p) ? undefined : closePicker(key);
   if(act==="close") return closePicker(key);
   if(act==="get") return getApp(key);
-  if(act==="check"){ p.status = null; draw(key); return checkStatus(key) }
+  if(act==="check"){ p.status = null; p.error = p.listError = ""; draw(key); return checkStatus(key) }
   if(act==="older"){ if(!p.listError){ p.before = p.next; p.next = null } return listVersions(key) }
   const id = act==="cancel" ? p.job?.id : p.status?.running?.id;
   btn.disabled = true;
@@ -1290,6 +1300,10 @@ document.addEventListener("change", e => {
   const el = e.target.closest("[data-as-version], [data-as-acquire]"); if(!el) return;
   const p = pickers[el.dataset.key];
   if(el.type==="checkbox") p.acquire = el.checked; else p.version = el.value;
+});
+/* back from the unlock page: carry on by itself */
+window.addEventListener("focus", () => {
+  Object.entries(pickers).forEach(([key,p]) => { if(phaseOf(p)==="locked") checkStatus(key) });
 });
 document.addEventListener("input", e => { if(e.target.matches(".urlfield [data-in]")) forgetFilled(e.target) });
 

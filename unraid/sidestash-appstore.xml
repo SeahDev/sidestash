@@ -14,7 +14,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/SeahDev/sidestash/issues</Support>
   <Project>https://github.com/SeahDev/sidestash</Project>
-  <Overview>Fetches apps your Apple account has, for Sidestash builds. Keeps the Apple login in an encrypted vault that stays locked after a restart until you type its passphrase in this container's Console: appstore unlock. It has no ports and no web page.</Overview>
+  <Overview>Fetches apps your Apple account has, for Sidestash builds. Keeps the Apple login in an encrypted vault that locks after an hour and after a restart, until you type its passphrase in Sidestash or in this container's Console: appstore unlock. It has no ports and no web page.</Overview>
   <Category>Tools: Other:</Category>
   <WebUI/>
   <TemplateURL>https://raw.githubusercontent.com/SeahDev/sidestash/main/unraid/sidestash-appstore.xml</TemplateURL>
@@ -25,4 +25,5 @@
   <Requires>A Docker network named sidestash that the Sidestash container is also on. In Extra Parameters, replace CHANGE-ME with a made-up MAC address and keep the rest: they lock the container down.</Requires>
   <Config Name="Data" Target="/data" Default="/mnt/user/appdata/sidestash-appstore" Mode="rw" Description="The encrypted vault, a download cache and unfinished work." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/sidestash-appstore</Config>
   <Config Name="App Store token" Target="APPSTORE_TOKEN" Default="" Mode="" Description="A long random string (at least 32 characters). Use the same one in the Sidestash container." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Lock after (minutes)" Target="LOCK_AFTER_MINUTES" Default="60" Mode="" Description="How long the vault stays open after you unlock it. A running download finishes first. 0 leaves it open until a restart." Type="Variable" Display="advanced" Required="false" Mask="false">60</Config>
 </Container>
