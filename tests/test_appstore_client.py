@@ -597,7 +597,7 @@ class AppStoreTests(unittest.TestCase):
 
     def test_upload_token_cannot_use_the_apple_account(self):
         script = TestClient(main.app, headers={"Authorization": "Bearer admin-token"})
-        self.assertEqual(script.get("/api/state").status_code, 200)
+        self.assertEqual(script.get("/api/state").status_code, 403)
         body = {"inputs": {"ipa_url": " appstore:latest"}}
         self.assertEqual(script.post("/api/apps/com.example.tweak/build", json=body).status_code, 403)
         self.assertEqual(self.fake.state.log, [])

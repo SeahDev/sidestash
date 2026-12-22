@@ -179,6 +179,14 @@ class Store:
         d = self.data.get("build_defaults") or {}
         return (cfg.get("fork_repo") or d.get("repo") or ""), (cfg.get("ref") or d.get("ref") or "main")
 
+    def drop_image(self, url: str | None) -> None:
+        """Delete an uploaded or copied image that was replaced or removed, unless something still uses it."""
+        name = (url or "").removeprefix("/icons/")
+        if url and url == f"/icons/{name}" and "/" not in name and url not in json.dumps(self.data):
+            path = ICON_DIR / name
+            if path.is_file():
+                path.unlink(missing_ok=True)
+
     def versions_for(self, bundle_id: str):
         return [v for v in self.data["versions"] if v["bundleIdentifier"] == bundle_id]
 

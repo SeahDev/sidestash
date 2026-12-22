@@ -70,10 +70,11 @@ def update(nid: str, body: dict) -> dict:
     cur = find(nid)
     if not cur:
         raise KeyError(nid)
-    cleaned = _clean(body, current=dict(cur))
+    cleaned, image = _clean(body, current=dict(cur)), cur.get("imageURL")
     cur.clear()
     cur.update(cleaned)
     store.save()
+    store.drop_image(image)
     return cur
 
 
@@ -83,6 +84,7 @@ def delete(nid: str) -> bool:
         return False
     items().remove(cur)
     store.save()
+    store.drop_image(cur.get("imageURL"))
     return True
 
 

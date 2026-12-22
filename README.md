@@ -62,12 +62,13 @@ change the image name and the URLs in it to your own.
 |---|---|
 | `PUBLIC_URL` | The address of the source as your phone sees it. Download links are built from it, so change it when you move servers. |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | Dashboard sign-in. |
-| `ADMIN_TOKEN` | Optional. Long random string for `scripts/upload.sh`. |
+| `ADMIN_TOKEN` | Optional. Long random string for `scripts/upload.sh`. It can only upload apps. |
 | `PORT` | Port the server listens on inside the container (default `8686`). Only matters with host or custom networking. |
 | `GITHUB_TOKEN` | Fine-grained token limited to **Only select repositories** (your build repo, or your forks): **Actions: read and write** and **Contents: read**. To update pinned build tools from the dashboard, raise **Contents** to read and write; to use Sync fork on a fork, also add **Workflows: read and write**. Give it nothing else. Also lifts the API rate limit for changelogs. |
 | `GITHUB_RELEASES_TOKEN` | Optional. For release notes from private repos `GITHUB_TOKEN` can't read, such as ones owned by another account: a fine-grained token made on that account, limited to those repos, with **Contents: read** only. Used only for release notes and screenshots, never for builds. |
 | `UPLOAD_LINK_HOURS` / `UPLOAD_LINK_DOWNLOADS` | Lifetime of the private links for decrypted IPAs you upload for builds (default 3 hours, 5 downloads). |
 | `PUID` / `PGID` | Docker only: the user the server runs as (default `99`/`100`, Unraid's nobody:users). It never runs as root. |
+| `FORWARDED_ALLOW_IPS` | Docker only: the proxies or tunnels trusted to say who a visitor is, for locking out wrong passwords (default: private addresses, so one on your network works as is). If yours has another address, add it, separated by commas. Never use `*`: visitors could then dodge the lockout. |
 | `UPDATE_CHECK_HOURS` | How often to check the original repos for releases and your forks for new commits (default `6`; `0` turns it off). |
 
 ## 3. Expose only the public part
@@ -276,7 +277,7 @@ scheme with a short content hash added, e.g. `Sparkle_1.6.1_Instagram_454.1.0_09
 - **Cross-site requests are refused.** Changes are only accepted with the
   `X-Sidestash` header the dashboard sends, which another site can't add.
   `scripts/upload.sh` uses `ADMIN_TOKEN` instead, which browsers never send on
-  their own.
+  their own. That token can upload an app and nothing else.
 - **Outside build tools are pinned.** With a `pins.json` in your build repo,
   nothing a tool's author changes reaches your IPAs until you update the pin.
 - **Dependencies:** Dependabot opens weekly pull requests for Python packages,

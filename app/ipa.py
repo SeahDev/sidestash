@@ -1,4 +1,5 @@
 """Read what the source needs straight out of an .ipa."""
+import errno
 import hashlib
 import plistlib
 import re
@@ -23,6 +24,17 @@ def sha256_file(path) -> str:
 
 
 def inspect_ipa(path) -> dict:
+    try:
+        return _inspect(path)
+    except IPAError:
+        raise
+    except Exception as e:     # a cut-short plist, a bad checksum: each part of the file fails its own way
+        if isinstance(e, OSError) and e.errno != errno.EINVAL:     # the disk's fault, not a wrong position in the file
+            raise
+        raise IPAError("That .ipa is damaged or incomplete. Download or build it again.") from e
+
+
+def _inspect(path) -> dict:
     try:
         z = zipfile.ZipFile(path)
     except zipfile.BadZipFile as e:

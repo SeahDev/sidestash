@@ -77,8 +77,7 @@ def version_tuple(s: str) -> tuple:
 
 def version_key(v):
     """Newest version number first; upload date breaks ties (same base, newer tweak)."""
-    nums = tuple(int(x) for x in re.findall(r"\d+", v["version"]))
-    return (nums, v["date"])
+    return (version_tuple(v["version"]), v["date"])
 
 
 def default_description(app: dict, latest: dict) -> str:

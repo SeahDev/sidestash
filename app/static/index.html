@@ -46,20 +46,7 @@ li span{display:block;color:var(--text-2);font-size:13px;font-variant-numeric:ta
   <ul id="apps"></ul>
 </main>
 <script>
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-// navigator.clipboard only exists on HTTPS and localhost; over plain HTTP, copy from a hidden field.
-async function copyText(text) {
-  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch {}
-  const ta = document.createElement("textarea");
-  ta.value = text; ta.setAttribute("readonly", "");
-  ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;font-size:16px";
-  document.body.appendChild(ta);
-  ta.select(); ta.setSelectionRange(0, text.length);
-  let ok = false;
-  try { ok = document.execCommand("copy"); } catch {}
-  ta.remove();
-  return ok;
-}
+/* @include common.js */
 fetch("/source.json").then(r=>r.json()).then(src=>{
   // The site root serves the source to store apps, so share the short address.
   const url = src.sourceURL.replace(/source\.json$/, "");

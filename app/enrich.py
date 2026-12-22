@@ -46,12 +46,16 @@ async def get_releases(c: httpx.AsyncClient, repo: str, count: int) -> httpx.Res
     return r
 
 
-async def github_releases(repo: str) -> list[dict]:
+async def github_releases(repo: str) -> list[dict] | None:
+    """The repo's newest releases, or None when GitHub couldn't give them."""
     if not repo:
         return []
-    async with httpx.AsyncClient(timeout=20) as c:
-        r = await get_releases(c, repo, 30)
-    return [x for x in r.json() if not x.get("draft")] if r.status_code == 200 else []
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as c:   # a renamed repo redirects
+            r = await get_releases(c, repo, 30)
+        return [x for x in r.json() if not x.get("draft")] if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return None
 
 
 def pick_release(releases: list[dict], tweak_version: str | None) -> dict | None:
@@ -73,26 +77,18 @@ def pick_release(releases: list[dict], tweak_version: str | None) -> dict | None
     }
 
 
-async def appstore_listed(bundle_id: str, country: str = "us") -> bool | None:
-    """True or False when the App Store answered; None when it couldn't be asked."""
+async def appstore_lookup(bundle_id: str, country: str = "us") -> dict | None:
+    """The App Store's listing, {} if it has none, or None when it couldn't be asked."""
+    if not bundle_id:
+        return {}
     try:
         async with httpx.AsyncClient(timeout=20, headers=UA) as c:
             r = await c.get("https://itunes.apple.com/lookup", params={"bundleId": bundle_id, "country": country})
         if r.status_code != 200:
             return None
-        return bool(r.json().get("results"))
+        results = r.json().get("results")
     except (httpx.HTTPError, ValueError):
         return None
-
-
-async def appstore_lookup(bundle_id: str, country: str = "us") -> dict:
-    if not bundle_id:
-        return {}
-    async with httpx.AsyncClient(timeout=20, headers=UA) as c:
-        r = await c.get("https://itunes.apple.com/lookup", params={"bundleId": bundle_id, "country": country})
-        if r.status_code != 200:
-            return {}
-        results = r.json().get("results", [])
     if not results:
         return {}
     x = results[0]

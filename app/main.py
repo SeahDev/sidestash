@@ -83,12 +83,13 @@ def _client(request: Request) -> str:
 
 def _locked_out(ip: str) -> bool:
     now = time.monotonic()
-    recent = [t for t in _failures.get(ip, []) if now - t < FAIL_WINDOW]
-    if recent:
-        _failures[ip] = recent
-    else:
-        _failures.pop(ip, None)
-    return len(recent) >= FAIL_LIMIT
+    for address, times in list(_failures.items()):     # forget old ones, whoever they were from
+        recent = [t for t in times if now - t < FAIL_WINDOW]
+        if recent:
+            _failures[address] = recent
+        else:
+            _failures.pop(address, None)
+    return len(_failures.get(ip, [])) >= FAIL_LIMIT
 
 
 def _password_ok(ip: str, user: str, password: str) -> bool:
@@ -152,13 +153,17 @@ def _signed_in(request: Request) -> bool:
         return False
 
 
+def _has_upload_token(request: Request) -> bool:
+    auth = request.headers.get("authorization", "")
+    return bool(ADMIN_TOKEN) and auth.startswith("Bearer ") and _same(auth[7:], ADMIN_TOKEN)
+
+
 def require_admin(request: Request):
     auth = request.headers.get("authorization", "")
-    # The upload token is never sent automatically by a browser, so scripts can skip the CSRF check.
-    if auth.startswith("Bearer ") and ADMIN_TOKEN and _same(auth[7:], ADMIN_TOKEN):
-        return
     if _signed_in(request):
         return _refuse_other_sites(request)
+    if _has_upload_token(request):
+        raise HTTPException(403, "The upload token can only upload apps. Sign in to the dashboard for this.")
     ip = _client(request)
     if _locked_out(ip):
         raise HTTPException(429, "Too many wrong passwords. Try again in 15 minutes.")
@@ -177,21 +182,23 @@ def require_admin(request: Request):
 admin = Depends(require_admin)
 
 
-def require_dashboard(request: Request):
-    """For what acts on the Apple account: signed in, not just holding the upload token."""
-    require_admin(request)
-    if request.headers.get("authorization", "").startswith("Bearer ") and not _signed_in(request):
-        raise HTTPException(403, "The upload token can't be used for this. Sign in to the dashboard.")
-    _refuse_other_sites(request)      # require_admin skips this when the upload token came along
+def require_uploader(request: Request):
+    """For publishing an .ipa: the upload token is enough. A browser never sends it on its
+    own, so scripts can skip the check for other sites."""
+    if not _has_upload_token(request):
+        require_admin(request)
+
+
+uploader = Depends(require_uploader)
 
 
 def require_appstore(request: Request):
-    require_dashboard(request)
+    require_admin(request)
     if not appstore.configured():
         raise HTTPException(404)
 
 
-appstore_dashboard = Depends(require_appstore)
+companion = Depends(require_appstore)
 
 
 # ---------------- shared by the routes below ----------------
@@ -212,7 +219,7 @@ def _version(vid: str) -> dict:
 
 def _repo(value, label: str) -> str:
     """owner/name from what was typed, which may be the repo's whole address."""
-    repo = str(value or "").strip().removeprefix("https://github.com/").strip("/")
+    repo = re.sub(r"^(https?://)?(www\.)?github\.com/", "", str(value or "").strip()).strip("/").removesuffix(".git")
     if repo and not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise HTTPException(400, f"{label} should look like owner/name.")
     return repo
@@ -232,8 +239,8 @@ async def _save_image(file: UploadFile, name: str, label: str, limit: int | None
 
 
 def page(name: str, headers: dict) -> HTMLResponse:
-    """One of our pages, with the styles it shares put in where it says /* @include x.css */."""
-    html = re.sub(r"/\* @include ([\w-]+\.css) \*/", lambda m: (STATIC / m[1]).read_text("utf-8"),
+    """One of our pages, with what it shares put in where it says /* @include x.css */ (or .js)."""
+    html = re.sub(r"/\* @include ([\w-]+\.(?:css|js)) \*/", lambda m: (STATIC / m[1]).read_text("utf-8"),
                   (STATIC / name).read_text("utf-8"))
     return HTMLResponse(html, headers=headers)
 
@@ -348,9 +355,9 @@ def font(filename: str):
 @app.api_route("/base/{token}/{filename}", methods=["GET", "HEAD"])
 def uploaded_ipa(token: str, filename: str, request: Request):
     """A decrypted IPA you uploaded for a build. Only reachable with its secret link."""
-    rng = request.headers.get("range", "")
-    new_download = request.method == "GET" and (not rng or rng.replace(" ", "").startswith("bytes=0-"))
-    path = uploads.find(token, filename, count=new_download)
+    # With If-Range the whole file may be sent whatever the range says, so it counts as all of it.
+    rng = "" if "if-range" in request.headers else request.headers.get("range", "")
+    path = uploads.find(token, filename, rng, count=request.method == "GET")
     if not path or not path.is_file():
         raise HTTPException(404)
     # Never cached: a cached copy would outlive the link's download limit and expiry.
@@ -475,12 +482,12 @@ def delete_upload(uid: str):
 
 # ---- get from App Store (the optional companion container) ----
 
-@app.get("/api/appstore/status", dependencies=[appstore_dashboard])
+@app.get("/api/appstore/status", dependencies=[companion])
 async def appstore_status():
     return await appstore.status()
 
 
-@app.post("/api/appstore/unlock", dependencies=[appstore_dashboard])
+@app.post("/api/appstore/unlock", dependencies=[companion])
 async def appstore_unlock(request: Request):
     try:
         passphrase = (await request.json())["passphrase"]
@@ -497,7 +504,7 @@ async def appstore_unlock(request: Request):
     return {"ok": True}
 
 
-@app.get("/api/appstore/versions", dependencies=[appstore_dashboard])
+@app.get("/api/appstore/versions", dependencies=[companion])
 async def appstore_versions(app_id: str, before: str | None = None):
     try:
         bundle = appstore.bundle_for(_app(app_id))
@@ -515,8 +522,10 @@ async def appstore_versions(app_id: str, before: str | None = None):
 async def update_source(request: Request):
     body = await request.json()
     allowed = {"name", "identifier", "subtitle", "description", "iconURL", "website", "tintColor"}
+    icon_before = store.data["source"].get("iconURL")
     store.data["source"].update({k: v for k, v in body.items() if k in allowed})
     store.save()
+    store.drop_image(icon_before)
     return store.data["source"]
 
 
@@ -555,14 +564,19 @@ async def update_app(bundle_id: str, request: Request):
         raise HTTPException(400, "Icon must come from the .ipa, the App Store, or a custom image.")
     if "kind" in body and body["kind"] not in ("tweak", "own"):
         raise HTTPException(400, "Type must be Tweaked App or Custom App.")
+    if "github_repo" in body:
+        body["github_repo"] = _repo(body["github_repo"], "The original repo")
+    if isinstance(body.get("build"), dict) and "fork_repo" in body["build"]:
+        body["build"]["fork_repo"] = _repo(body["build"]["fork_repo"], "The build repo")
     if body.get("kind") == "own":
         app_["appstore"] = {}   # no App Store listing: no icon, screenshots or genre from it
     if "category" in body:
         # store the id AltStore understands; "" means use the App Store's
         body["category"] = category_id(body["category"])
-    before, kind_before = store.build_target(app_), app_.get("kind", "tweak")
+    before, kind_before, icon_before = store.build_target(app_), app_.get("kind", "tweak"), app_.get("iconURL")
     app_.update({k: v for k, v in body.items() if k in APP_FIELDS})
     store.save()
+    store.drop_image(icon_before)
     if "screenshots" in body:
         try:
             await shots.sync(app_)
@@ -599,10 +613,11 @@ def delete_app(bundle_id: str, versions: bool = False):
     uploads.remove_linked(link for b in store.data["builds"] if b["bundleIdentifier"] == bundle_id
                           for link in (b.get("links") or {}).values())
     store.data["builds"] = [b for b in store.data["builds"] if b["bundleIdentifier"] != bundle_id]
-    for m in (store.data["apps"][bundle_id].get("screenshot_mirrors") or {}).values():
-        (ICON_DIR / m["path"].rsplit("/", 1)[-1]).unlink(missing_ok=True)
-    store.data["apps"].pop(bundle_id, None)
+    app_ = store.data["apps"].pop(bundle_id)
     store.save()
+    mirrors = (app_.get("screenshot_mirrors") or {}).values()
+    for image in (app_.get("iconURL"), app_.get("ipa_icon"), *(m["path"] for m in mirrors)):
+        store.drop_image(image)
     return {"ok": True, "versions_deleted": len(mine)}
 
 
@@ -610,6 +625,8 @@ def delete_app(bundle_id: str, versions: bool = False):
 async def refresh_store(bundle_id: str):
     app_ = _app(bundle_id)
     info = await refresh_appstore(app_)
+    if info is None:
+        raise HTTPException(502, "Couldn't reach the App Store. Try again in a moment.")
     if not info:
         raise HTTPException(404, "The App Store has no listing for that bundle ID in the US store.")
     return info
@@ -650,13 +667,14 @@ async def upload_news_image(file: UploadFile = File(...)):
 @app.post("/api/apps/{bundle_id}/icon", dependencies=[admin])
 async def upload_icon(bundle_id: str, file: UploadFile = File(...)):
     app_ = _app(bundle_id)
-    app_["iconURL"] = await _save_image(file, slug(bundle_id), "Icons")
-    app_["icon_source"] = "custom"
+    image = await _save_image(file, slug(bundle_id), "Icons")
+    old, app_["iconURL"], app_["icon_source"] = app_.get("iconURL"), image, "custom"
     store.save()
+    store.drop_image(old)
     return app_
 
 
-@app.post("/api/upload", dependencies=[admin])
+@app.post("/api/upload", dependencies=[uploader])
 async def upload(file: UploadFile = File(...), notes: str = Form("")):
     if not (file.filename or "").lower().endswith(".ipa"):
         raise HTTPException(400, "Choose an .ipa file.")
@@ -685,8 +703,10 @@ async def patch_version(vid: str, request: Request):
 @app.post("/api/versions/{vid}/refresh", dependencies=[admin])
 async def refresh_version(vid: str):
     v = _version(vid)
-    await enrich_versions(store.data["apps"][v["bundleIdentifier"]], [v])
+    complete = await enrich_versions(store.data["apps"][v["bundleIdentifier"]], [v])
     store.save()
+    if not complete:
+        raise HTTPException(502, "Couldn't read everything from GitHub or the App Store. What was saved before is kept.")
     return v
 
 
@@ -784,16 +804,9 @@ async def load_workflow(bundle_id: str):
     return cfg["schema"]
 
 
-def _check_apple_use(request: Request, inputs: dict) -> None:
-    """Building from the App Store acts on the Apple account, so the upload token isn't enough."""
-    if appstore.wanted(inputs):
-        require_dashboard(request)
-
-
 @app.post("/api/apps/{bundle_id}/build", dependencies=[admin])
 async def start_build(bundle_id: str, request: Request):
     inputs = (await request.json()).get("inputs") or {}
-    _check_apple_use(request, inputs)
     try:
         return _public(await builds.start_build(bundle_id, inputs, base_url(request)))
     except builds.BuildError as e:
@@ -803,7 +816,6 @@ async def start_build(bundle_id: str, request: Request):
 @app.post("/api/builds/{build_id}/rerun", dependencies=[admin])
 async def rerun_build(build_id: str, request: Request, acquire: bool = False):
     """acquire: the app isn't on the Apple account yet, and may be added if it's free."""
-    _check_apple_use(request, (store.find_build(build_id) or {}).get("inputs") or {})
     try:
         return _public(await builds.retry_build(build_id, base_url(request), acquire))
     except builds.BuildError as e:

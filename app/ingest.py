@@ -40,7 +40,7 @@ def tweak_version_from(filename: str) -> str:
 def refresh_ipa_icon(app: dict) -> bool:
     """Take the app's icon from its newest published version's .ipa. Returns True
     if it changed. Blocking (reads the .ipa): run it in a thread."""
-    mine = [v for v in store.data["versions"] if v["bundleIdentifier"] == app["bundleIdentifier"]]
+    mine = store.versions_for(app["bundleIdentifier"])
     published = [v for v in mine if v.get("published")] or mine
     if not published:
         return False
@@ -71,7 +71,8 @@ def backfill_ipa_icons() -> None:
             pass
 
 
-async def refresh_appstore(app: dict) -> dict:
+async def refresh_appstore(app: dict) -> dict | None:
+    """Look the app up again; what was saved stays if there's no answer. Returns what appstore_lookup does."""
     info = await enrich.appstore_lookup(app.get("appstore_bundle_id") or app["bundleIdentifier"])
     if info:
         # Don't copy the App Store description into the app: store apps such as
@@ -82,28 +83,29 @@ async def refresh_appstore(app: dict) -> dict:
     return info
 
 
-async def enrich_versions(app: dict, versions: list[dict]) -> None:
-    """Fill in the release notes of these versions of one app, looking the app up once."""
+async def enrich_versions(app: dict, versions: list[dict]) -> bool:
+    """Fill in the release notes of these versions of one app, looking the app up once.
+    Returns False if GitHub or the App Store didn't answer; notes saved from it stay."""
     if not versions:
-        return
+        return True
     own = is_own(app)
-    # your own app has no App Store listing to look up
-    found = await asyncio.gather(enrich.github_releases(app.get("github_repo", "")),
-                                 *([] if own else [refresh_appstore(app)]), return_exceptions=True)
-    releases = found[0] if isinstance(found[0], list) else []
-    info = found[1] if not own and isinstance(found[1], dict) else {}
+    releases, info = await asyncio.gather(
+        enrich.github_releases(app.get("github_repo", "")),
+        enrich.appstore_lookup("") if own else refresh_appstore(app))   # your own app has no listing to look up
     for v in versions:
         # Your own app's GitHub release is matched by the app's version, a tweak's by the tweak's.
-        v["github_release"] = enrich.pick_release(releases, v["version"] if own else v.get("tweakVersion"))
+        if releases is not None:
+            v["github_release"] = enrich.pick_release(releases, v["version"] if own else v.get("tweakVersion"))
         # App Store notes describe the *current* store version, so only attach them
         # when this IPA is built on that exact version. Your own app has none.
         if own:
             v["appstore_notes"] = None
-        elif info.get("version") and version_tuple(info["version"]) == version_tuple(v["version"]):
+        elif info and info["version"] and version_tuple(info["version"]) == version_tuple(v["version"]):
             v["appstore_notes"] = {"version": info["version"], "releaseNotes": info.get("releaseNotes", "")}
         else:
             v.setdefault("appstore_notes", None)
         v["localizedDescription"] = enrich.compose_notes(app, v)
+    return releases is not None and info is not None
 
 
 def published_name(app: dict, version: str, tweak_version: str, variant: str | None, sha: str) -> str:
@@ -134,7 +136,7 @@ async def _publish(tmp_path: Path, original_name: str, custom_notes: str, origin
 
     created = meta["bundleIdentifier"] not in store.data["apps"]
     app = store.ensure_app(meta["bundleIdentifier"], meta["name"])
-    if created and await enrich.appstore_listed(meta["bundleIdentifier"]) is False:
+    if created and await refresh_appstore(app) == {}:
         # A new bundle ID the App Store says it doesn't have is an app you made.
         # (If the App Store couldn't be asked, it stays a tweak; change it on the Listing tab.)
         app["kind"] = "own"

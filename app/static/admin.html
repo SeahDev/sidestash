@@ -314,12 +314,12 @@ textarea.notes{width:100%;max-height:none;min-height:160px;resize:vertical;paddi
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
+/* @include common.js */
 let S = null;
 let view = localStorage.getItem("view") || "";
 const appTab = {};             // which part of each app page is showing: build, listing or versions
 const $ = (s, el=document) => el.querySelector(s);
 const $$ = (s, el=document) => [...el.querySelectorAll(s)];
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmtSize = n => n > 1e9 ? (n/1e9).toFixed(2)+" GB" : (n/1e6).toFixed(1)+" MB";
 const fmtDate = s => s ? new Date(s).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"}) : "";
 const fmtDay = s => s ? new Date(s).toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"}) : "";
@@ -334,22 +334,6 @@ const ICONS = {
   add: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 8v8M8 12h8"/></svg>',
   source: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h16M4 12h16M4 17.5h10"/><circle cx="18" cy="17.5" r="2"/></svg>',
 };
-
-/* Copy to the clipboard. navigator.clipboard only exists on HTTPS pages and localhost,
-   and the dashboard is usually opened over plain HTTP on the LAN, so fall back to
-   copying from a hidden text field. Returns false if neither works. */
-async function copyText(text){
-  try{ if(navigator.clipboard && window.isSecureContext){ await navigator.clipboard.writeText(text); return true } }catch{}
-  const ta = document.createElement("textarea");
-  ta.value = text; ta.setAttribute("readonly", "");
-  ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;font-size:16px";  // 16px: no zoom on iOS
-  document.body.appendChild(ta);
-  ta.select(); ta.setSelectionRange(0, text.length);
-  let ok = false;
-  try{ ok = document.execCommand("copy") }catch{}
-  ta.remove();
-  return ok;
-}
 
 function toast(msg, err=false){
   const t = $("#toast"); t.textContent = msg; t.className = "toast show" + (err?" err":"");

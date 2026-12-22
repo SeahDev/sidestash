@@ -169,7 +169,7 @@ async def _get_apps(build: dict) -> None:
 async def _dispatch(build: dict) -> None:
     """Start the workflow run."""
     fork, wf = build["fork"], build["workflow"]
-    async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
+    async with httpx.AsyncClient(timeout=30, headers=gh_headers(), follow_redirects=True) as c:
         # The newest run before this one, so the fallback in _find_run can match
         # by run ID instead of by time (the server's clock may not agree with GitHub's).
         after_run_id = None
@@ -248,7 +248,7 @@ async def cancel_build(build_id: str) -> dict:
         await asyncio.wait([task], timeout=15)     # lets a download in progress be stopped too
     if build["run_id"]:
         try:
-            async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
+            async with httpx.AsyncClient(timeout=30, headers=gh_headers(), follow_redirects=True) as c:
                 r = await c.post(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}/cancel")
         except httpx.HTTPError as e:
             watch(build)

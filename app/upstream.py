@@ -140,13 +140,14 @@ async def check_app(c: httpx.AsyncClient, app: dict) -> dict:
 
 async def _check_appstore(app: dict) -> None:
     try:
-        await refresh_appstore(app)
+        if await refresh_appstore(app) is None:
+            log.warning("App Store lookup failed")
     except Exception as e:     # the last known version stays
         log.warning("App Store lookup failed (%s)", type(e).__name__)
 
 
 async def check_all() -> dict:
-    async with httpx.AsyncClient(timeout=30, headers=gh_headers()) as c:
+    async with httpx.AsyncClient(timeout=30, headers=gh_headers(), follow_redirects=True) as c:
         apps = list(store.data["apps"].values())
         await asyncio.gather(*(check_app(c, a) for a in apps), *(_check_appstore(a) for a in apps if not is_own(a)))
         try:
@@ -176,7 +177,7 @@ async def sync_fork(app: dict) -> dict:
     fork, ref = store.build_target(app)
     if not fork:
         raise SyncError("Set your fork first.")
-    async with httpx.AsyncClient(timeout=60, headers=gh_headers()) as c:
+    async with httpx.AsyncClient(timeout=60, headers=gh_headers(), follow_redirects=True) as c:
         info = await _fork_status(c, fork, ref)
         if not info["parent"]:
             raise SyncError(info.get("note", "Not a fork."))
