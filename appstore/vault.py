@@ -127,6 +127,7 @@ class Vault:
 
     def unlock(self, passphrase: str) -> None:
         data, key, salt = self._open(passphrase)
+        self._key = self._salt = None      # if this fails, what's in the folder must never be saved
         empty(self.folder)
         try:
             unpack(data, self.folder)
@@ -136,17 +137,13 @@ class Vault:
         self._key, self._salt = key, salt
 
     def change(self, old: str, new: str) -> None:
-        """Make `new` the passphrase. A locked vault stays locked, and nothing is unpacked."""
+        """Make `new` the passphrase. A locked vault stays locked, and nothing is unpacked.
+        It re-encrypts what the file holds, never the open copy, which could be incomplete."""
         if len(new) < MIN_PASSPHRASE:
             raise VaultError(f"Use a passphrase of at least {MIN_PASSPHRASE} characters.", "too_short")
         data, _, _ = self._open(old)
-        if self.unlocked:
-            data = pack(self.folder)      # may be newer than the file, if a save failed
         salt = os.urandom(SALT)
-        key = derive(new, salt)
-        self._write(data, key, salt)
-        if self.unlocked:
-            self._key, self._salt = key, salt
+        self._write(data, derive(new, salt), salt)
 
     def save(self) -> None:
         if not self.unlocked:
@@ -167,6 +164,8 @@ class Vault:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
+        if self.unlocked:       # at once, or a later save would bring the old passphrase back
+            self._key, self._salt = key, salt
         d = os.open(self.path.parent, os.O_RDONLY)
         try:
             os.fsync(d)

@@ -96,6 +96,24 @@ class VaultTests(Base):
             v.unlock(new); self.assertEqual((v.folder / "a/secret").read_text(), "hush-hush" if locked else "newer")
             v.change(new, PASS)
 
+    def test_changing_the_passphrase_never_saves_a_half_open_vault(self):
+        v, new = self.make(), "another long passphrase"          # still open, as when the time is up
+        with mock.patch.object(vault_mod, "unpack", side_effect=OSError), self.assertRaises(OSError): v.unlock(PASS)
+        self.assertFalse(v.unlocked)
+        v.change(PASS, new); v.unlock(new); self.assertEqual((v.folder / "a/secret").read_text(), "hush-hush")
+        (v.folder / "a/secret").unlink()                         # something went wrong with the open copy
+        v.change(new, PASS); v.lock(); v.unlock(PASS); self.assertEqual((v.folder / "a/secret").read_text(), "hush-hush")
+
+    def test_a_changed_passphrase_stays_changed_if_the_disk_complains_afterwards(self):
+        v, new, real = self.make(), "another long passphrase", os.fsync
+        def fsync(fd):
+            if os.path.isdir(f"/dev/fd/{fd}") or __import__("stat").S_ISDIR(os.fstat(fd).st_mode): raise OSError
+            real(fd)
+        with mock.patch("os.fsync", fsync), self.assertRaises(OSError): v.change(PASS, new)
+        v.save(); v.lock()
+        with self.assertRaises(VaultError): v.unlock(PASS)
+        v.unlock(new)
+
     def test_unsafe_archives_are_refused(self):
         for name, kind in (("../x", tarfile.REGTYPE), ("/x", tarfile.REGTYPE), ("l", tarfile.SYMTYPE), ("h", tarfile.LNKTYPE)):
             b = io.BytesIO()

@@ -64,7 +64,8 @@ a{color:var(--accent)}
       return old.focus();
     }
     field.value = "";
-    if (error) { fail(error.message); return field.focus() }
+    $("old").hidden = true; old.required = false;      // asked for again only if it's still needed
+    if (error) { $("sub").textContent = $("sub").dataset.hint; fail(error.message); return field.focus() }
     if (done.note) return show(done.note, false);
     show("Unlocked.", false);
     location.replace("/admin");     // it opens where you left it, and a waiting update carries on

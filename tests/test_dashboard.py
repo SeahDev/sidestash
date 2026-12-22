@@ -308,6 +308,7 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(change(here, **body).status_code, 400, body)
         with patch.object(password.os, "replace", side_effect=OSError):
             self.assertEqual(change(here, current="pw", new=new).status_code, 500)
+        self.assertEqual(list(store_mod.DATA_DIR.glob("*.tmp")), [])
         self.assertEqual(self.login(self.client(), "pw"), "/admin")
         r = change(here, current="pw", new=new)
         self.assertEqual((r.status_code, r.json()), (200, {"ok": True, "vault": "none"}))
@@ -327,11 +328,90 @@ class DashboardTests(unittest.TestCase):
 
     def test_a_damaged_password_file_never_brings_the_old_password_back(self):
         password.save("a new long password")
-        for damage in ("", "{}", "[]", '{"salt": "zz"}', password.FILE.read_text().replace('"n": 16', '"n": 15')):
+        for damage in ("", "{}", "[]", '{"salt": "zz"}', password.FILE.read_text().replace('"hash": "', '"hash": "zz')):
             password.FILE.write_text(damage)
             main._failures.clear()
             self.assertEqual(self.login(self.client(), "pw"), "wrong", damage)
             self.assertEqual(self.login(self.client(), "a new long password"), "wrong", damage)
+
+    def test_a_damaged_password_file_ends_sessions_too(self):
+        password.save("a new long password")
+        c, good = self.signed_in(), json.loads(password.FILE.read_text())
+        self.assertEqual(c.get("/api/state").status_code, 200)
+        for damage in ({"v": 9}, {"salt": ""}, {"hash": good["hash"][:-2]}, {"hash": 5}):
+            password.FILE.write_text(json.dumps({**good, **damage}))
+            self.assertEqual(c.get("/api/state").status_code, 401, damage)
+        password.FILE.unlink()
+        password.FILE.symlink_to("/nowhere/at/all")
+        self.assertEqual(self.login(self.client(), "pw"), "wrong")
+
+    def test_a_reset_doesnt_bring_old_sign_ins_back(self):
+        old, here = self.signed_in(), self.signed_in()
+        self.assertEqual(here.post("/api/password", json={"current": "pw", "new": "a new long password"}).status_code, 200)
+        password.FILE.unlink()
+        self.assertEqual(old.get("/api/state").status_code, 401)
+        self.assertEqual(here.get("/api/state").status_code, 401)
+
+    def test_a_very_long_first_password_still_works(self):
+        long = "x" * 1100
+        with patch.object(password, "FROM_ENV", long):
+            c = self.signed_in()
+            self.assertEqual(self.login(self.client(), long), "/admin")
+            self.assertEqual(c.post("/api/password", json={"current": long, "new": "a new long password"}).status_code, 200)
+
+    def held_up(self, step, first, then):
+        """Run `first` up to a step after its password was checked, and `then` meanwhile."""
+        checked, go, real, out = threading.Event(), threading.Event(), getattr(*step), {}
+
+        def slow(*args):
+            if not checked.is_set():
+                checked.set()
+                go.wait(1)
+            return real(*args)
+        with patch.object(*step, slow):
+            a = threading.Thread(target=lambda: out.update(first=first()))
+            a.start()
+            checked.wait(5)
+            b = threading.Thread(target=lambda: out.update(then=then()))
+            b.start()
+            b.join(0.3)
+            go.set()
+            a.join()
+            b.join()
+        return out["first"], out["then"]
+
+    def test_two_changes_at_once_cannot_both_work(self):
+        one, two = self.signed_in(), self.signed_in()
+        change = lambda c, new: lambda: c.post("/api/password", json={"current": "pw", "new": new}).status_code
+        results = self.held_up((password, "save"), change(one, "the first new one"), change(two, "the second new one"))
+        self.assertEqual(sorted(results)[0], 200)
+        self.assertNotEqual(sorted(results)[1], 200)
+
+    def test_a_sign_in_overtaken_by_a_change_is_worth_nothing(self):
+        late, here = self.client(), self.signed_in()
+        self.held_up((main, "_new_session"), lambda: self.login(late, "pw"),
+                     lambda: here.post("/api/password", json={"current": "pw", "new": "a new long password"}))
+        self.assertTrue(password.is_saved())
+        self.assertEqual(late.get("/api/state").status_code, 401)
+
+    def test_waiting_sign_ins_dont_hold_up_the_source(self):
+        c, go = self.client(), threading.Event()
+
+        def slow(pw):
+            go.wait(5)
+            return False
+        with patch.object(password, "matches", slow):
+            waiting = [threading.Thread(target=self.login, args=(c, "no")) for _ in range(60)]    # more than the shared pool
+            [t.start() for t in waiting]
+            threading.Event().wait(0.3)
+            got = []
+            source = threading.Thread(target=lambda: got.append(c.get("/fonts/none.woff2").status_code))
+            source.start()
+            source.join(2)
+            early = list(got)
+            go.set()
+            [t.join() for t in (*waiting, source)]
+            self.assertEqual(early, [404])
 
     def test_no_password_means_no_way_in(self):
         with patch.object(password, "FROM_ENV", ""):
@@ -343,8 +423,8 @@ class DashboardTests(unittest.TestCase):
     def test_the_real_cost(self):
         with patch.object(password, "COST", {"n": 2**17, "r": 8, "p": 1}):
             password.save("a new long password")
-        self.assertTrue(password.matches("a new long password"))
-        self.assertFalse(password.matches("a new long passworD"))
+            self.assertTrue(password.matches("a new long password"))
+            self.assertFalse(password.matches("a new long passworD"))
 
     def test_made_up_addresses_run_into_the_total(self):
         c = self.client()

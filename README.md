@@ -308,7 +308,7 @@ scheme with a short content hash added, e.g. `Sparkle_1.6.1_Instagram_454.1.0_09
 ## Backups
 
 Everything lives in `/data`: `db.json` (settings, versions, news), the IPAs,
-the images and `session.key`. On Unraid, include the Sidestash appdata folder in
+the images, `session.key` and `admin.json` (your password's hash). On Unraid, include the Sidestash appdata folder in
 the **Appdata Backup** plugin. **Source → Data → Backup** in the dashboard
 downloads `db.json` and the images as a zip, without the IPAs (GitHub can build
 those again).

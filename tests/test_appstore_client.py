@@ -240,6 +240,21 @@ class AppStoreTests(unittest.TestCase):
         self.assertEqual(self.unlock(self.NEW, "pw")[0], 200)
         self.assertEqual(self.fake.state.passphrase, self.NEW)
 
+    def test_moving_the_vault_can_be_tried_again_when_only_the_unlock_failed(self):
+        self.choose_password()
+        real, calls = appstore.unlock, []
+
+        async def flaky(passphrase):
+            calls.append(1)
+            if len(calls) == 1:
+                raise appstore.AppStoreError("busy")
+            await real(passphrase)
+        self.fake.state.mode = "locked"
+        with patch.object(appstore, "unlock", flaky):
+            self.assertEqual(self.unlock(self.NEW, fake.PASSPHRASE)[0], 409)
+            self.assertEqual(self.fake.state.passphrase, self.NEW)
+            self.assertEqual(self.unlock(self.NEW, fake.PASSPHRASE)[0], 200)     # the old one is refused by now
+
     def test_a_wrong_dashboard_password_never_reaches_the_vault(self):
         self.choose_password()
         self.fake.state.log.clear()

@@ -8,10 +8,10 @@ import os
 import re
 import secrets
 import shutil
-import threading
 import time
 import zipfile
-from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import httpx
@@ -73,7 +73,7 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 FAIL_LIMIT, FAIL_WINDOW = 10, 15 * 60          # 10 wrong passwords in 15 minutes locks that address out
 FAIL_TOTAL = 100                               # this many from anywhere stops all sign-ins: on your own network, an address can be made up
 _failures: dict[str, list[float]] = {}
-_checking = threading.Lock()
+_checker = ThreadPoolExecutor(1, "password")
 
 
 def _same(a: str, b: str) -> bool:
@@ -95,19 +95,24 @@ def _locked_out(ip: str) -> bool:
     return len(_failures.get(ip, [])) >= FAIL_LIMIT or sum(map(len, _failures.values())) >= FAIL_TOTAL
 
 
-def _check_password(request: Request, password: str, user: str | None = None) -> str:
-    """"ok", "wrong" or "locked". A wrong one counts towards locking that address out.
-    One at a time, or a burst of guesses would all get in before the first was counted."""
+async def _with_password(request: Request, password: str, user: str | None = None, then=lambda: None) -> tuple[str, object]:
+    """Check the password: "ok", "wrong" or "locked", and what `then` returned if it was right.
+
+    A wrong one counts towards locking that address out. All of it, `then` included, is one at a
+    time in a thread of its own: guesses can't get in before earlier ones are counted, nothing acts
+    on a password that has just been changed, and waiting ones don't hold up the source."""
     ip = _client(request)
-    with _checking:
+
+    def run():
         if _locked_out(ip):
-            return "locked"
+            return "locked", None
         if password_.matches(password) and (user is None or _same(user, ADMIN_USER)):
             _failures.pop(ip, None)
-            return "ok"
+            return "ok", then()
         _failures.setdefault(ip, []).append(time.monotonic())
-    logging.warning("Wrong dashboard password from %s", ip)
-    return "wrong"
+        logging.warning("Wrong dashboard password from %s", ip)
+        return "wrong", None
+    return await asyncio.get_running_loop().run_in_executor(_checker, run)
 
 
 def _from_other_site(request: Request) -> bool:
@@ -138,10 +143,13 @@ SESSION_DAYS = 30
 _KEY_FILE = DATA_DIR / "session.key"
 
 
+def _new_key() -> None:
+    password_.write_private(_KEY_FILE, secrets.token_hex(32))
+
+
 def _session_key() -> bytes:
     if not _KEY_FILE.exists():
-        _KEY_FILE.write_text(secrets.token_hex(32))
-        _KEY_FILE.chmod(0o600)
+        _new_key()
     secret = _KEY_FILE.read_text().strip()
     return hashlib.sha256(f"{secret}\0{ADMIN_USER}\0{password_.fingerprint()}".encode()).digest()
 
@@ -406,19 +414,19 @@ def password_page(request: Request):
 
 
 @app.post("/login")
-def login(request: Request, username: str = Form(""), password: str = Form("")):
+async def login(request: Request, username: str = Form(""), password: str = Form("")):
     """A plain form post, so password managers offer to fill and save it."""
     # Only this site's own sign-in page may sign you in (stops another site signing you in).
     if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
         raise HTTPException(403)
-    result = _check_password(request, password, username)
+    result, session = await _with_password(request, password, username, _new_session)
     if result != "ok":
         return RedirectResponse(f"/login?error={result}", 303)
-    return _sign_in(request, RedirectResponse("/admin", 303))
+    return _sign_in(request, RedirectResponse("/admin", 303), session)
 
 
-def _sign_in(request: Request, r: Response) -> Response:
-    r.set_cookie(SESSION_COOKIE, _new_session(), max_age=SESSION_DAYS * 86400, path="/",
+def _sign_in(request: Request, r: Response, session: str) -> Response:
+    r.set_cookie(SESSION_COOKIE, session, max_age=SESSION_DAYS * 86400, path="/",
                  httponly=True, samesite="strict", secure=request.url.scheme == "https")
     return r
 
@@ -432,17 +440,16 @@ async def _typed(request: Request, *names: str) -> list[str]:
             raise ValueError
     except (ValueError, KeyError, TypeError):
         raise HTTPException(400, "Fill in every field.") from None
-    if any(len(v) > password_.MAX for v in values):
-        raise HTTPException(400, f"Use at most {password_.MAX} characters.")
     return values
 
 
-async def _confirm(request: Request, password: str) -> None:
+async def _confirm(request: Request, password: str, then=lambda: None):
     """Ask for the dashboard password again. Never 401: the dashboard would sign you out."""
-    result = await asyncio.to_thread(_check_password, request, password)
+    result, value = await _with_password(request, password, then=then)
     if result != "ok":
         raise HTTPException(409, "Too many wrong passwords. Try again in 15 minutes." if result == "locked"
                             else "That isn't your current Sidestash password.")
+    return value
 
 
 @app.post("/api/password", dependencies=[admin])
@@ -452,13 +459,18 @@ async def change_password(request: Request):
     Saved here first. If the vault can't follow now, or has a passphrase of its own, the unlock
     page asks for its old one once, so there's no order of failures that leaves it shut for good."""
     current, new = await _typed(request, "current", "new")
-    if len(new) < password_.MIN:
-        raise HTTPException(400, f"Use at least {password_.MIN} characters.")
+    if not password_.MIN <= len(new) <= password_.MAX:
+        raise HTTPException(400, f"Use at least {password_.MIN} characters, and at most {password_.MAX}.")
     if new == current:
         raise HTTPException(400, "That's the password you have now. Choose a new one.")
-    await _confirm(request, current)
+
+    def save() -> str:
+        password_.save(new)
+        with suppress(OSError):     # so no earlier sign-in works again if the password is ever reset
+            _new_key()
+        return _new_session()
     try:
-        await asyncio.to_thread(password_.save, new)
+        session = await _confirm(request, current, save)
     except OSError:
         raise HTTPException(500, "The new password couldn't be saved, so nothing changed. Check that /data has space.") from None
     vault = "none"
@@ -468,7 +480,7 @@ async def change_password(request: Request):
             vault = "changed"
         except appstore.AppStoreError as e:
             vault = "none" if e.code == "no_vault" else "asks"
-    return _sign_in(request, JSONResponse({"ok": True, "vault": vault}))
+    return _sign_in(request, JSONResponse({"ok": True, "vault": vault}), session)
 
 
 @app.post("/logout")
@@ -552,6 +564,8 @@ async def appstore_unlock(request: Request):
     old: the vault's, if it still has another one. It then moves to the dashboard password."""
     one = password_.is_saved()
     [passphrase], old, note = await _typed(request, "passphrase"), "", ""
+    if len(passphrase) > password_.MAX:         # the container's limit too
+        raise HTTPException(400, f"Use at most {password_.MAX} characters.")
     if one:
         if (await request.json()).get("old"):
             [old] = await _typed(request, "old")
@@ -561,9 +575,10 @@ async def appstore_unlock(request: Request):
             try:
                 await appstore.change_passphrase(old, passphrase)
             except appstore.AppStoreError as e:
-                if e.code != "outdated":
+                if e.code == "outdated":
+                    note, passphrase = str(e), old
+                elif e.code != "wrong_passphrase":      # it may have moved in an earlier try, so see if it opens
                     raise
-                note, passphrase = str(e), old
         await appstore.unlock(passphrase)
     except appstore.AppStoreError as e:     # 409, never 401: the dashboard would sign you out
         if e.code == "wrong_passphrase" and one:
