@@ -152,6 +152,84 @@ GitHub token **Contents: Read and write** on that repo as well. Pins marked
 `"hold": true` are skipped by **Update all**. See
 [SeahDev/builds](https://github.com/SeahDev/builds) for an example.
 
+## Get apps from the App Store (optional)
+
+Many builds need a decrypted .ipa of the original app. This adds a **Get from App Store**
+button next to **Upload .ipa**: it downloads an app your Apple account has, decrypts it, and
+fills in the private link. Use it only for apps you have a right to, and keep the decrypted
+files to yourself. It uses [ipatool](https://github.com/majd/ipatool) and
+[UnfairPlay](https://github.com/DrWhax/unfairplay), and needs an Intel or AMD server.
+
+The Apple login never goes into Sidestash. It's kept by a second container,
+`sidestash-appstore`, which has no ports and no web page. Consider using a separate Apple
+account for it.
+
+**1. Make an UnfairPlay file on your Mac** (Apple silicon):
+
+1. In the App Store app, sign in with the Apple account you'll use here. It must be the same one.
+2. Install any iPhone app from it, open the app once, and quit it.
+3. Download [UnfairPlay](https://github.com/DrWhax/unfairplay/releases) and run, in its folder
+   (no `/` at the end of the app's path):
+
+   ```sh
+   sudo ./unfairplay setup --app "/Applications/APPNAME.app"
+   ```
+
+   It prints where it saved the file, next to `"model"`. Keep that file private.
+
+**2. Prepare Unraid.** In Unraid's terminal:
+
+```sh
+docker network create sidestash
+mkdir -p /mnt/user/appdata/sidestash-appstore && chown 99:100 /mnt/user/appdata/sidestash-appstore
+openssl rand -hex 32                                    # the token for step 3
+openssl rand -hex 5 | sed 's/../:&/g; s/^/02/'          # a made-up MAC address for step 3
+```
+
+Turn on **Settings › Docker › Preserve user defined networks** (stop Docker to change it), or
+Unraid deletes the network when Docker restarts.
+
+**3. Add the container.** Copy [`unraid/sidestash-appstore.xml`](unraid/sidestash-appstore.xml) to
+`/boot/config/plugins/dockerMan/templates-user/my-sidestash-appstore.xml`, then Add Container ›
+Template: sidestash-appstore. Fill in the token. In **Extra Parameters** (Advanced View), replace
+`CHANGE-ME` with the MAC address and leave the rest, which locks the container down.
+
+Then edit the Sidestash container: set **Network Type** to `sidestash`, **App Store address** to
+`http://sidestash-appstore:8687`, and **App Store token** to the same token. If a reverse proxy or
+tunnel reaches Sidestash by container name, it has to be on that network too.
+
+**4. Set it up.** Open the App Store container's **Console** and run `appstore setup` to choose a
+passphrase. Then, in Terminal on your Mac, send the UnfairPlay file straight into the vault:
+
+```sh
+ssh root@TOWER docker exec -i sidestash-appstore appstore import-model < "/path/to/the/file.bin"
+```
+
+Back in the Console, run `appstore login` and sign in. The first time can take a few minutes.
+
+**After a restart or update, the container is locked** until you open its Console and run
+`appstore unlock`. Only Get from App Store needs it. The source, installs, updates, Upload .ipa
+and builds keep working while it's locked, stopped or removed.
+
+| Command | What it does |
+|---|---|
+| `appstore status` | Says what's set up and what to do next |
+| `appstore unlock` / `appstore lock` | Opens or closes the vault |
+| `appstore login` | Signs in again, when Apple asks for it |
+| `appstore forget` | Deletes the vault, with the login and UnfairPlay file in it |
+
+**How the login is protected.** The password, session, cookies and UnfairPlay file are in one
+encrypted file, `vault.enc`. Unlocked, they exist only in memory; `--memory-swap` in Extra Parameters
+keeps that memory from being swapped to disk (Docker's log warns if your system can't enforce it, in
+which case turn swap off on the server). Sidestash can ask for a status, a
+version list or an app, and never for the login. Your Apple ID is removed from each decrypted app,
+which is then checked and deleted if anything is left. What this can't stop: someone with root on
+the server while the vault is unlocked. The passphrase can't be recovered; if you lose it, run
+`appstore forget` and set it up again.
+
+ipatool depends on Apple's private systems, so it stops working now and then until it's updated.
+Upload .ipa always works.
+
 ## 5. Building on your Mac instead
 
 Build as the tweak's README describes, then either drag the .ipa onto the

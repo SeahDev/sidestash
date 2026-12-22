@@ -28,3 +28,12 @@ jobs:
           tags: |
             ${{ steps.name.outputs.image }}:latest
             ${{ steps.name.outputs.image }}:${{ github.sha }}
+      # The optional App Store container. Its tools only come as linux/amd64 here.
+      - uses: docker/build-push-action@v7
+        with:
+          push: true
+          file: appstore/Dockerfile
+          platforms: linux/amd64
+          tags: |
+            ${{ steps.name.outputs.image }}-appstore:latest
+            ${{ steps.name.outputs.image }}-appstore:${{ github.sha }}
