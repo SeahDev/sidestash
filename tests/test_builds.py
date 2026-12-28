@@ -218,6 +218,16 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PackagingRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expired_packaging_inputs_never_send_a_retry(self):
+        build = {"id": "expired-packaging", "fork": "owner/builds", "status": "failed", "run_id": 42,
+                 "packaging_job_id": 8, "packaging_attempt": 2, "inputs": {"ipa_url": "appstore:latest"},
+                 "links": {"ipa_url": "https://stash.example/base/" + "a" * 32 + "/app.ipa"}}
+        with patch.object(builds.httpx, "AsyncClient", side_effect=AssertionError("Unexpected GitHub request")) as client:
+            with self.assertRaisesRegex(builds.BuildError, "Try again"):
+                await builds.retry_packaging(build)
+            client.assert_not_called()
+        self.assertEqual(build["status"], "failed")
+
     async def test_waiting_job_and_runner_timeout_can_retry_only_packaging(self):
         actions = "/repos/owner/builds/actions"
         build = {"id": "packaging", "fork": "owner/builds", "workflow": "ytkace.yml",
@@ -230,9 +240,10 @@ class PackagingRetryTests(unittest.IsolatedAsyncioTestCase):
         posts = []
         seen_waiting = []
         packaging_status = "queued"
+        failed_job_lookups = 0
 
         def github(request):
-            nonlocal packaging_status
+            nonlocal packaging_status, failed_job_lookups
             if request.method == "POST":
                 posts.append(request.url.path)
                 return httpx.Response(201)
@@ -242,6 +253,9 @@ class PackagingRetryTests(unittest.IsolatedAsyncioTestCase):
                 packaging_status = status
                 return httpx.Response(200, json={"status": status, "conclusion": conclusion, "run_attempt": attempt})
             self.assertEqual(request.url.path, f"{actions}/runs/42/attempts/2/jobs")
+            if packaging_status == "completed" and not failed_job_lookups:
+                failed_job_lookups += 1
+                return httpx.Response(503)
             return httpx.Response(200, json={"jobs": [
                 {"id": 7, "name": "tweak", "conclusion": "success"},
                 {"id": 8, "name": "ipa", "status": packaging_status, "conclusion": "cancelled"},
@@ -261,5 +275,6 @@ class PackagingRetryTests(unittest.IsolatedAsyncioTestCase):
             await builds._tasks.pop(build["id"])
             import_artifacts.assert_awaited_once()
         self.assertEqual(posts, [f"{actions}/jobs/8/rerun"])
+        self.assertEqual(failed_job_lookups, 1)
         self.assertEqual(seen_waiting, [False, True, False, False, False])
         self.assertEqual(build["conclusion"], "success")

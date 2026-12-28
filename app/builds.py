@@ -262,6 +262,11 @@ async def retry_packaging(build: dict):
         raise BuildError("Packaging can only be retried after GitHub cancels it while waiting for a Mac.")
     if build_id in _packaging_requests:
         raise BuildError("GitHub is already being asked to retry packaging.")
+    try:
+        uploads.check_links([*(build.get("inputs") or {}).values(), *(build.get("links") or {}).values()])
+    except LookupError:
+        raise BuildError("The build's source IPA link has expired. Choose Try again to get it from the App Store, "
+                         "or upload the IPA again and start a new build.") from None
     _packaging_requests.add(build_id)
     try:
         async with httpx.AsyncClient(timeout=30, headers=gh_headers(), follow_redirects=True) as c:
@@ -369,12 +374,19 @@ async def _packaging_state(c: httpx.AsyncClient, build: dict, run: dict) -> tupl
     if run["status"] == "completed" and run["conclusion"] != "failure":
         return False, None
     url = f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}/attempts/{attempt}/jobs"
-    try:
-        r = await c.get(url, params={"per_page": 100})
-        r.raise_for_status()
-    except (httpx.HTTPStatusError, httpx.TransportError):
-        return False, None  # job detail is optional; keep watching the workflow
-    jobs = r.json().get("jobs", [])
+    # Before settling on a generic failure, give transient job lookups one more chance.
+    for retry in (False, True):
+        try:
+            r = await c.get(url, params={"per_page": 100})
+            r.raise_for_status()
+            jobs = r.json().get("jobs", [])
+            break
+        except (httpx.HTTPStatusError, httpx.TransportError) as e:
+            if retry or run["status"] != "completed" or (
+                isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500
+            ):
+                return False, None  # job detail is optional; keep watching the workflow
+            await asyncio.sleep(POLL_SECONDS)
     if not any(j["name"] == "tweak" and j["conclusion"] == "success" for j in jobs):
         return False, None
     ipa = next((j for j in jobs if j["name"] == "ipa"), None)
