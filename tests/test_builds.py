@@ -1,5 +1,6 @@
 import io
 import os
+import plistlib
 import unittest
 import zipfile
 from pathlib import Path
@@ -17,15 +18,15 @@ def setUpModule():
         from app import builds, main
 
 
-class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
+class ArtifactImportTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.build = {
             "id": "build-1", "fork": "owner/builds", "run_id": 42, "run_confirmed": True,
-            "status": "in_progress", "started": builds.now_iso(),
+            "status": "in_progress", "started": builds.now_iso(), "bundleIdentifier": "com.example.app",
         }
         self.events = []
         self.fail_import = False
-        self.fail_delete = False
+        self.second_bundle = "com.example.app"
         self.missing = False
         self.damaged = None
         self.second_name = "app-b"
@@ -40,14 +41,6 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
 
     def github(self, request):
         path = request.url.path
-        if request.method == "DELETE":
-            self.assertEqual(request.headers["Authorization"], "Bearer mock-token")
-            self.assertTrue(path.startswith(self.artifact_path + "/"))
-            id_ = int(path.rsplit("/", 1)[-1])
-            self.events.append(f"delete {id_}")
-            if self.fail_delete and id_ == 1:
-                return httpx.Response(403, text="Bearer mock-token")
-            return httpx.Response(204)
         self.assertEqual(request.method, "GET")
         if path == self.run_path:
             return httpx.Response(200, json={"status": "completed", "conclusion": "success"})
@@ -67,7 +60,10 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
         id_ = path.split("/")[-2]
         if self.damaged and id_ == "2":
             return self.damaged
-        return httpx.Response(200, content=self.zip({f"{id_}.ipa": self.zip({"Payload/A.app/Info.plist": b"x"})}))
+        bundle = self.second_bundle if id_ == "2" else "com.example.app"
+        info = plistlib.dumps({"CFBundleIdentifier": bundle, "CFBundleShortVersionString": "1.0"})
+        ipa = self.zip({"Payload/A.app/Info.plist": info})
+        return httpx.Response(200, content=self.zip({f"{id_}.ipa": ipa}))
 
     def zip(self, files):
         archive = io.BytesIO()
@@ -76,7 +72,8 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
                 z.writestr(name, data)
         return archive.getvalue()
 
-    async def ingest(self, path: Path, name, *, origin):
+    async def ingest(self, path: Path, name, *, origin, metadata):
+        self.assertEqual(metadata["bundleIdentifier"], self.build["bundleIdentifier"])
         self.events.append(f"import {name}")
         path.unlink()
         if self.fail_import and name == "2.ipa":
@@ -87,12 +84,13 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
         client = httpx.AsyncClient(transport=httpx.MockTransport(self.github),
                                    headers={"Authorization": "Bearer mock-token"})
         with (patch.object(builds.httpx, "AsyncClient", return_value=client),
+              patch.dict(builds.store.data["apps"], {"com.example.app": {}}),
               patch.object(builds, "ingest", side_effect=self.ingest)):
             await builds._watch(self.build)
 
-    async def test_deletes_all_live_artifacts_only_after_all_imports(self):
+    async def test_imports_ipas_without_deleting_any_github_artifact(self):
         await self.watch_build()
-        self.assertEqual(self.events, ["import 1.ipa", "import 2.ipa", "delete 1", "delete 2", "delete 3"])
+        self.assertEqual(self.events, ["import 1.ipa", "import 2.ipa"])
         self.assertEqual(self.build["status"], "done")
         self.assertEqual(len(self.build["imported"]), 2)
         self.assertIsNone(self.build["cleanup_error"])
@@ -122,7 +120,7 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
                 self.second_name, self.damaged = name, httpx.Response(200, content=content)
                 with self.assertLogs("builds", level="ERROR"):
                     await self.watch_build()
-                self.assertEqual(self.events, ["import 1.ipa"])
+                self.assertEqual(self.events, [])
                 self.assertEqual(self.build["status"], "failed")
                 self.assertIn(name, self.build["error"])
 
@@ -135,7 +133,7 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
             self.build["status"] = "in_progress"
         self.second_name, self.damaged = "log.txt", httpx.Response(200, content=b"all good")
         await self.watch_build()
-        self.assertEqual(self.events, ["import 1.ipa", "delete 1", "delete 2", "delete 3"])
+        self.assertEqual(self.events, ["import 1.ipa"])
 
     async def test_signed_link_stays_out_of_the_log(self):
         self.damaged = httpx.Response(503, request=httpx.Request("GET", "https://x/?sig=SIGNED"))
@@ -144,24 +142,25 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("/2/zip", "".join(logs.output))
         self.assertIn("503", self.build["error"])
 
-    async def test_guessed_run_is_published_but_never_cleaned_up(self):
+    async def test_guessed_run_is_never_imported(self):
         self.build["run_confirmed"] = False
         with patch.object(builds.uploads, "remove_linked") as remove:
             await self.watch_build()
         remove.assert_not_called()
-        self.assertEqual(self.events, ["import 1.ipa", "import 2.ipa"])
-        self.assertEqual(self.build["status"], "done")
-        self.assertIn("left there", self.build["cleanup_error"])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.build["status"], "failed")
+        self.assertIn("didn't confirm", self.build["error"])
+        with self.assertRaisesRegex(builds.BuildError, "didn't confirm"):
+            builds.recheck(self.build)
 
-    async def test_delete_failure_keeps_build_published_and_cleanup_continues(self):
-        self.fail_delete = True
-        with self.assertLogs("builds", level="WARNING") as logs:
+    async def test_mismatched_bundle_in_later_artifact_stops_all_publication(self):
+        self.second_bundle = "com.example.other"
+        with self.assertLogs("builds", level="ERROR"):
             await self.watch_build()
-        self.assertEqual(self.events[-3:], ["delete 1", "delete 2", "delete 3"])
-        self.assertEqual(self.build["status"], "done")
-        self.assertIn("could not be removed", self.build["cleanup_error"])
-        self.assertIn("403", logs.output[0])
-        self.assertNotIn("mock-token", logs.output[0])
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.build["status"], "failed")
+        self.assertIn("2.ipa has bundle ID com.example.other", self.build["error"])
+        self.assertFalse(list(builds.TMP_DIR.glob("*.ipa")))
 
     async def test_retry_reports_missing_artifacts(self):
         self.missing = True
@@ -199,14 +198,15 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(200, json={"status": "in_progress", "conclusion": None})
             return self.github(request)
 
-        async def existing(path, name, *, origin):
-            await self.ingest(path, name, origin=origin)
+        async def existing(path, name, *, origin, metadata):
+            await self.ingest(path, name, origin=origin, metadata=metadata)
             return {"version": "1.0", "duplicate": True}
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(github),
                                    headers={"Authorization": "Bearer mock-token"})
         with (patch.object(builds.store, "find_build", return_value=self.build),
               patch.object(builds.httpx, "AsyncClient", return_value=client),
+              patch.dict(builds.store.data["apps"], {"com.example.app": {}}),
               patch.object(builds, "ingest", side_effect=existing),
               patch.object(builds, "POLL_SECONDS", 0)):
             await main.retry_watch(self.build["id"])
@@ -219,7 +219,7 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
 
 class PackagingRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_expired_packaging_inputs_never_send_a_retry(self):
-        build = {"id": "expired-packaging", "fork": "owner/builds", "status": "failed", "run_id": 42,
+        build = {"id": "expired-packaging", "fork": "owner/builds", "status": "failed", "run_id": 42, "run_confirmed": True,
                  "packaging_job_id": 8, "packaging_attempt": 2, "inputs": {"ipa_url": "appstore:latest"},
                  "links": {"ipa_url": "https://stash.example/base/" + "a" * 32 + "/app.ipa"}}
         with patch.object(builds.httpx, "AsyncClient", side_effect=AssertionError("Unexpected GitHub request")) as client:
@@ -231,7 +231,7 @@ class PackagingRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_waiting_job_and_runner_timeout_can_retry_only_packaging(self):
         actions = "/repos/owner/builds/actions"
         build = {"id": "packaging", "fork": "owner/builds", "workflow": "ytkace.yml",
-                 "run_id": 42, "status": "in_progress", "started": builds.now_iso()}
+                 "run_id": 42, "run_confirmed": True, "status": "in_progress", "started": builds.now_iso()}
         runs = iter([
             (2, "queued", None), (2, "completed", "failure"),
             (2, "completed", "failure"), (2, "completed", "failure"),
@@ -281,7 +281,7 @@ class PackagingRetryTests(unittest.IsolatedAsyncioTestCase):
 
     def failed_packaging(self, id_):
         return {"id": id_, "fork": "owner/builds", "workflow": "ytkace.yml", "bundleIdentifier": "a.b",
-                "status": "failed", "run_id": 42, "packaging_job_id": 8, "packaging_attempt": 2,
+                "status": "failed", "run_id": 42, "run_confirmed": True, "packaging_job_id": 8, "packaging_attempt": 2,
                 "inputs": {}, "started": builds.now_iso()}
 
     async def test_unanswered_packaging_retry_is_still_followed(self):

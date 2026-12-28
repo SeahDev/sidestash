@@ -13,4 +13,6 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
 EXPOSE 8686
 VOLUME ["/data"]
+HEALTHCHECK --interval=60s --timeout=5s --start-period=20s \
+  CMD ["python", "-c", "import os, urllib.request as u; u.urlopen('http://127.0.0.1:' + os.environ['PORT'] + '/healthz', timeout=4).close()"]
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

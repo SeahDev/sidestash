@@ -292,6 +292,11 @@ def source_response(request: Request, extra: dict | None = None, build=None) -> 
     return Response(body, media_type="application/json", headers=headers)
 
 
+@app.get("/healthz", status_code=204, response_class=Response)
+def health():
+    return Response(status_code=204)
+
+
 @app.get("/source.json")
 @app.get("/apps.json")
 def source(request: Request):
@@ -825,8 +830,7 @@ async def check_updates():
 
 @app.get("/api/backup", dependencies=[admin])
 def backup():
-    """Settings, versions, news and images in one zip. Not the IPAs: they're large,
-    and GitHub can build them again. Back up /data as a whole for those."""
+    """Export source metadata and images. A full backup needs the entire data volume."""
     stamp = time.strftime("%Y-%m-%d")
     out = TMP_DIR / f"backup-{new_id()}.zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
