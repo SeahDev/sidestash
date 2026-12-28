@@ -50,7 +50,7 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 @asynccontextmanager
 async def lifespan(_app):
     if not password_.is_set():
-        logging.warning("ADMIN_PASSWORD is not set: the dashboard will refuse every login.")
+        logging.warning("ADMIN_PASSWORD is empty or still uses the old sample value. Dashboard sign-in is disabled.")
     clear_tmp()
     store.migrate()
     uploads.prune()

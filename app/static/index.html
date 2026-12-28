@@ -44,7 +44,7 @@ li span{display:block;color:var(--text-2);font-size:13px;font-variant-numeric:ta
   <p class="sub" id="sub"></p>
   <div class="actions">
     <a class="pill filled" id="add" hidden>Add to AltStore</a>
-    <a class="pill" href="/source.json" id="source">Source URL</a>
+    <a class="pill" href="/source.json" id="source">View source JSON</a>
     <button class="pill" id="copy" hidden>Copy link</button>
   </div>
   <p class="sub" id="status" role="status"></p>
@@ -55,10 +55,11 @@ li span{display:block;color:var(--text-2);font-size:13px;font-variant-numeric:ta
 const source = document.getElementById("source");
 const copy = document.getElementById("copy");
 const status = document.getElementById("status");
+let shareURL = source.href;
 copy.hidden = false;
 copy.onclick = async () => {
-  if (await copyText(source.href)) copy.textContent = "Copied";
-  else window.prompt("Copy the source link:", source.href);
+  if (await copyText(shareURL)) copy.textContent = "Copied";
+  else window.prompt("Copy the source link:", shareURL);
 };
 status.textContent = "Loading apps…";
 
@@ -73,15 +74,17 @@ fetch(source.href).then(r => {
   document.getElementById("name").textContent = src.name;
   document.getElementById("sub").textContent = src.subtitle || "";
   source.href = src.sourceURL || source.href;
+  // Use the same short address that the dashboard shares.
+  shareURL = source.href.replace(/source\.json$/, "");
   copy.textContent = "Copy link";
   const add = document.getElementById("add");
-  add.href = "altstore://source?url=" + encodeURIComponent(source.href);
+  add.href = "altstore://source?url=" + encodeURIComponent(shareURL);
   add.hidden = false;
   document.getElementById("apps").innerHTML = apps;
   document.getElementById("catalog").hidden = !src.apps.length;
   status.textContent = src.apps.length ? "" : "No apps have been published yet.";
 }).catch(() => {
-  status.textContent = "Couldn’t load the apps. Open the source URL or reload to try again.";
+  status.textContent = "Couldn’t load the apps. Open the source JSON or reload to try again.";
 });
 </script>
 </body>

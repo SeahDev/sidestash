@@ -525,12 +525,14 @@ function recoverButtons(b, older){
 }
 function buildButtons(b){
   const failed = b.status==="failed", add = b.error_code==="not_owned";
+  const unconfirmed = failed && !b.pending && !(b.run_confirmed && b.run_id);
+  const actions = unconfirmed && b.fork ? `https://github.com/${b.fork.split("/").map(encodeURIComponent).join("/")}/actions` : "";
   return [
     b.status==="locked" ? `<a class="pill filled" href="/unlock" data-keep>Unlock</a>` : "",
     recoverButtons(b),
-    failed ? `<button class="pill${canCheck(b) ? "" : " filled"}" data-rerun="${b.id}" ${add?"data-acquire":""}>${add?"Add it if it's free, and try again":"Try again"}</button>` : "",
-    b.run_confirmed && b.run_url ? `<a class="pill" href="${esc(b.run_url)}" target="_blank" rel="noopener">Open log on GitHub</a>` :
-      failed && !b.pending && b.fork ? `<a class="pill" href="https://github.com/${b.fork.split("/").map(encodeURIComponent).join("/")}/actions" target="_blank" rel="noopener">Open GitHub Actions</a>` : "",
+    actions ? `<a class="pill filled" href="${actions}" target="_blank" rel="noopener">Open GitHub Actions</a>` : "",
+    failed ? `<button class="pill${canCheck(b) || unconfirmed ? "" : " filled"}" data-rerun="${b.id}" ${add?"data-acquire":""} ${unconfirmed?"data-confirm-unconfirmed":""}>${add?"Add it if it's free, and try again":"Try again"}</button>` : "",
+    b.run_confirmed && b.run_url ? `<a class="pill" href="${esc(b.run_url)}" target="_blank" rel="noopener">Open log on GitHub</a>` : "",
     ACTIVE(b) && !["importing","starting"].includes(b.status) ? `<button class="pill danger" data-cancel="${b.id}">Cancel</button>` : "",
   ].join("");
 }
@@ -1044,7 +1046,7 @@ function newAppView(){
         <label class="field wide">Type<select data-f="kind" data-kind-picker>
           <option value="tweak">Tweaked App</option>
           <option value="own">Custom App</option></select></label>
-        ${field("bundleIdentifier","Bundle ID","","com.example.app")}
+        ${field("bundleIdentifier","Bundle ID your build produces","","com.example.app")}
         ${field("name","Name","","App name")}
         ${field("github_repo","GitHub repo, for release notes","","owner/repo")}
         <div data-tweak-only style="display:contents">${field("base_app_name","Base app name","","YouTube")}</div>
@@ -1349,6 +1351,8 @@ document.addEventListener("click", async e => {
 document.addEventListener("click", async e => {
   const btn = e.target.closest("[data-rerun]"); if(!btn) return;
   e.preventDefault(); e.stopPropagation();
+  if(btn.hasAttribute("data-confirm-unconfirmed") &&
+     !confirm("GitHub may already have started this build. Check GitHub Actions before starting another run. Start a new run?")) return;
   btn.disabled = true;
   try{ await api(`/api/builds/${btn.dataset.rerun}/rerun${btn.hasAttribute("data-acquire")?"?acquire=true":""}`, {method:"POST"}) }
   catch(err){ toast(err.message, true) }

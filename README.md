@@ -145,7 +145,10 @@ Then press **Start build**. The run panel next to it shows each stage and links
 to the log on GitHub. Sidestash publishes IPAs from the confirmed run once
 their bundle IDs match the app you built. The new version appears under
 **Versions**. GitHub keeps the artifacts according to the repository's
-retention settings.
+retention settings. Anyone signed in to GitHub with read access to the
+build repo can download them while they last. Use a short `retention-days`
+on your artifact upload step to limit public availability and storage use
+in private repos. [GitHub artifact retention](https://docs.github.com/en/actions/tutorials/store-and-share-data#configuring-a-custom-artifact-retention-period)
 
 If the dispatch response gets lost, look for the run in the repository's
 **Actions** tab before starting another build. You can download the correct
@@ -369,7 +372,8 @@ App Store downloads. Use a full volume backup for recovery.
   after `UPLOAD_LINK_HOURS`.
 - **Hide from source** removes a version from the listing. Its direct download
   URL still works. Deleting the version removes the origin file. To withdraw
-  cached copies from a CDN you run, also purge the IPA URL there. Copies people
+  cached copies from a CDN you run, also purge the IPA URL there. Remove any
+  copies still stored as GitHub Actions artifacts separately. Copies people
   already downloaded or cached can remain.
 - **Not affiliated** with Apple, AltStore, or the authors of any tweak or app
   you use it with.

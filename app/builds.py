@@ -522,9 +522,13 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
         metadata = []
         for ipa_path, name in candidates:
             meta = await asyncio.to_thread(inspect_ipa, ipa_path)
-            if meta["bundleIdentifier"] != bundle_id:
-                actual = meta["bundleIdentifier"] or "(missing)"
-                raise BuildError(f"{name} has bundle ID {actual}; this build expects {bundle_id}.")
+            actual = meta["bundleIdentifier"]
+            if not actual:
+                raise BuildError(f"{name} is missing a bundle ID in Info.plist.")
+            if actual != bundle_id:
+                raise BuildError(f"{name} has bundle ID {actual}; this build expects {bundle_id}. "
+                                 f"Add an app with bundle ID {actual} and set up the build on that app, "
+                                 "or change the workflow to produce the expected bundle ID.")
             if not meta["version"]:
                 raise BuildError(f"{name} is missing a version in Info.plist.")
             metadata.append(meta)
