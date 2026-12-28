@@ -504,7 +504,8 @@ const fromStore = b => Object.values(b.inputs||{}).some(v=>String(v).startsWith(
 function buildSteps(b){
   const a = S.apps[b.bundleIdentifier] || {}, store = fromStore(b), failed = b.status==="failed";
   const names = [...(b.vault ? ["Unlock the App Store vault"] : []),
-    ...(store ? [`Get ${baseName(a)}${b.got?" "+b.got:""}`] : []), "Build on GitHub", "Publish to the source"];
+    ...(store ? [`Get ${baseName(a)}${b.got?" "+b.got:""}`] : []),
+    b.waiting_for_mac && !failed ? "Waiting for a GitHub Mac runner" : "Build on GitHub", "Publish to the source"];
   const build = names.length - 2;
   const at = b.status==="done" ? names.length : b.pending ? (b.vault==="unlocked" ? 1 : 0) + (failed && b.got ? 1 : 0) : b.status==="importing" || (failed && b.conclusion==="success") ? build+1 : build;
   return {names, at, failed};
@@ -515,10 +516,12 @@ function stepsList(b){
 }
 function buildButtons(b){
   const failed = b.status==="failed", add = b.error_code==="not_owned";
+  const canCheck = failed && !b.pending && (b.run_id || !b.conclusion);
   return [
     b.status==="locked" ? `<a class="pill filled" href="/unlock" data-keep>Unlock</a>` : "",
-    failed ? `<button class="pill filled" data-rerun="${b.id}" ${add?"data-acquire":""}>${add?"Add it if it's free, and try again":"Try again"}</button>` : "",
-    failed && !b.pending && (!b.conclusion||b.conclusion==="success") ? `<button class="pill" data-retry="${b.id}">Check again</button>` : "",
+    failed && b.packaging_job_id ? `<button class="pill filled" data-retry-packaging="${b.id}">Retry packaging</button>` : "",
+    canCheck ? `<button class="pill${b.packaging_job_id ? "" : " filled"}" data-retry="${b.id}">Check GitHub again</button>` : "",
+    failed ? `<button class="pill${canCheck ? "" : " filled"}" data-rerun="${b.id}" ${add?"data-acquire":""}>${add?"Add it if it's free, and try again":"Try again"}</button>` : "",
     b.run_url ? `<a class="pill" href="${esc(b.run_url)}" target="_blank" rel="noopener">Open log on GitHub</a>` : "",
     ACTIVE(b) && !["importing","starting"].includes(b.status) ? `<button class="pill danger" data-cancel="${b.id}">Cancel</button>` : "",
   ].join("");
@@ -1319,11 +1322,15 @@ function wire(){
 }
 
 document.addEventListener("click", async e => {
-  const btn = e.target.closest("[data-cancel], [data-retry]"); if(!btn) return;
-  const id = btn.dataset.cancel;
-  if(id && !confirm("Cancel this build?\n\nIts run on GitHub is cancelled too, if it has started.")) return;
+  const btn = e.target.closest("[data-cancel], [data-retry], [data-retry-packaging]"); if(!btn) return;
+  const {cancel, retry, retryPackaging} = btn.dataset;
+  if(cancel && !confirm("Cancel this build?\n\nIts run on GitHub is cancelled too, if it has started.")) return;
+  const action = cancel ? "cancel" : retryPackaging ? "retry-packaging" : "retry";
   btn.disabled = true;
-  try{ await api(id ? `/api/builds/${id}/cancel` : `/api/builds/${btn.dataset.retry}/retry`, {method:"POST"}); toast(id ? "Build cancelled" : "Checking the run again") }
+  try{
+    await api(`/api/builds/${cancel || retryPackaging || retry}/${action}`, {method:"POST"});
+    toast(cancel ? "Build cancelled" : retryPackaging ? "Packaging queued on GitHub" : "Checking the run again");
+  }
   catch(err){ toast(err.message, true); btn.disabled = false }
   refreshLive();
 });

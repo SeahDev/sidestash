@@ -934,9 +934,20 @@ async def retry_watch(build_id: str):
         raise HTTPException(400, "This build is already being published.")
     if b.get("pending"):
         raise HTTPException(400, "This build never reached GitHub. Use Try again.")
-    b.update(status="queued" if not b["run_id"] else "in_progress", error=None)
-    if b["run_id"]:
-        b["dispatched"] = now_iso()  # restart the 3-hour watch window
-    store.save()
-    builds.watch(b)
+    try:
+        builds.recheck(b)
+    except builds.BuildError as e:
+        raise HTTPException(400, str(e)) from None
+    return _public(b)
+
+
+@app.post("/api/builds/{build_id}/retry-packaging", dependencies=[admin])
+async def retry_packaging(build_id: str):
+    b = store.find_build(build_id)
+    if not b:
+        raise HTTPException(404)
+    try:
+        await builds.retry_packaging(b)
+    except builds.BuildError as e:
+        raise HTTPException(400, str(e)) from None
     return _public(b)

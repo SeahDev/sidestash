@@ -185,3 +185,81 @@ class ArtifactCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.status_code, 400)
         self.assertIn("already published", error.exception.detail)
         self.assertEqual(self.build["status"], "done")
+
+    async def test_recheck_follows_rerun_and_records_existing_ipa(self):
+        self.build.update(status="failed", conclusion="failure", error="Original attempt failed")
+        polled = []
+
+        def github(request):
+            if request.url.path == self.run_path:
+                polled.append(self.build["status"])
+                if len(polled) == 1:
+                    return httpx.Response(200, json={"status": "queued", "conclusion": None})
+                if len(polled) == 2:
+                    return httpx.Response(200, json={"status": "in_progress", "conclusion": None})
+            return self.github(request)
+
+        async def existing(path, name, *, origin):
+            await self.ingest(path, name, origin=origin)
+            return {"version": "1.0", "duplicate": True}
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(github),
+                                   headers={"Authorization": "Bearer mock-token"})
+        with (patch.object(builds.store, "find_build", return_value=self.build),
+              patch.object(builds.httpx, "AsyncClient", return_value=client),
+              patch.object(builds, "ingest", side_effect=existing),
+              patch.object(builds, "POLL_SECONDS", 0)):
+            await main.retry_watch(self.build["id"])
+            await builds._tasks.pop(self.build["id"])
+        self.assertEqual(polled, ["in_progress", "queued", "in_progress"])
+        self.assertEqual(self.build["status"], "done")
+        self.assertEqual(self.build["run_id"], 42)
+        self.assertTrue(all(ipa["duplicate"] for ipa in self.build["imported"]))
+
+
+class PackagingRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_waiting_job_and_runner_timeout_can_retry_only_packaging(self):
+        actions = "/repos/owner/builds/actions"
+        build = {"id": "packaging", "fork": "owner/builds", "workflow": "ytkace.yml",
+                 "run_id": 42, "status": "in_progress", "started": builds.now_iso()}
+        runs = iter([
+            (2, "queued", None), (2, "completed", "failure"),
+            (2, "completed", "failure"), (2, "completed", "failure"),
+            (3, "completed", "success"),
+        ])
+        posts = []
+        seen_waiting = []
+        packaging_status = "queued"
+
+        def github(request):
+            nonlocal packaging_status
+            if request.method == "POST":
+                posts.append(request.url.path)
+                return httpx.Response(201)
+            if request.url.path == f"{actions}/runs/42":
+                attempt, status, conclusion = next(runs)
+                seen_waiting.append(bool(build.get("waiting_for_mac")))
+                packaging_status = status
+                return httpx.Response(200, json={"status": status, "conclusion": conclusion, "run_attempt": attempt})
+            self.assertEqual(request.url.path, f"{actions}/runs/42/attempts/2/jobs")
+            return httpx.Response(200, json={"jobs": [
+                {"id": 7, "name": "tweak", "conclusion": "success"},
+                {"id": 8, "name": "ipa", "status": packaging_status, "conclusion": "cancelled"},
+            ]})
+
+        client = httpx.AsyncClient
+        with (patch.object(builds.httpx, "AsyncClient", side_effect=lambda **kw: client(
+                  transport=httpx.MockTransport(github), **kw)),
+              patch.object(builds, "POLL_SECONDS", 0),
+              patch.object(builds, "_import_artifacts") as import_artifacts,
+              patch.object(builds.store, "find_build", return_value=build)):
+            await builds._watch(build)
+            self.assertEqual(build["status"], "failed")
+            self.assertIn("before a Mac runner picked it up", build["error"])
+            self.assertEqual(build["packaging_job_id"], 8)
+            await main.retry_packaging(build["id"])
+            await builds._tasks.pop(build["id"])
+            import_artifacts.assert_awaited_once()
+        self.assertEqual(posts, [f"{actions}/jobs/8/rerun"])
+        self.assertEqual(seen_waiting, [False, True, False, False, False])
+        self.assertEqual(build["conclusion"], "success")
