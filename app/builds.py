@@ -31,7 +31,7 @@ PLAIN_FILES = {".txt", ".log", ".md", ".json", ".xml", ".html", ".plist", ".yml"
 DEB = re.compile(r"(?<![a-z0-9])debs?(?![a-z0-9])")   # "package-deb", but not "app-debug" or a commit like 91deb28
 DAMAGED = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError)   # what zipfile raises for one
 _tasks: dict[str, asyncio.Task] = {}
-_packaging_requests: set[str] = set()
+_retrying: set[str] = set()   # failed builds with a retry being sent
 
 
 class BuildError(Exception):
@@ -237,12 +237,16 @@ async def retry_build(build_id: str, base: str = "", acquire: bool = False) -> d
         same = old.get("bundle") and old["bundle"] == appstore.bundle_for(app)
     except (LookupError, appstore.AppStoreError) as e:
         raise BuildError(str(e))
-    return await start_build(old["bundleIdentifier"], inputs, base, acquire, old.get("links") if same else None)
+    _retrying.add(build_id)
+    try:
+        return await start_build(old["bundleIdentifier"], inputs, base, acquire, old.get("links") if same else None)
+    finally:
+        _retrying.discard(build_id)
 
 
 def _check_not_retrying(build_id: str):
-    if build_id in _packaging_requests:
-        raise BuildError("GitHub is already being asked to retry packaging.")
+    if build_id in _retrying:
+        raise BuildError("This build is already being retried.")
 
 
 def recheck(build: dict):
@@ -263,6 +267,7 @@ def _resume_watch(build: dict, expected_attempt: int | None = None):
     _set(build, status="in_progress" if build["run_id"] else "queued", error=None, conclusion=None,
          waiting_for_mac=False, packaging_job_id=None, packaging_attempt=None,
          expected_attempt=expected_attempt, **fields)
+    _tasks.pop(build["id"], None)   # a failed build's watcher may still be closing, and would block a new one
     watch(build)
 
 
@@ -277,7 +282,7 @@ async def retry_packaging(build: dict):
     except LookupError:
         raise BuildError("The build's source IPA link has expired. Choose Try again to get it from the App Store, "
                          "or upload the IPA again and start a new build.") from None
-    _packaging_requests.add(build_id)
+    _retrying.add(build_id)
     try:
         async with httpx.AsyncClient(timeout=30, headers=gh_headers(), follow_redirects=True) as c:
             repo_url = f"{API}/repos/{build['fork']}"
@@ -286,13 +291,29 @@ async def retry_packaging(build: dict):
             run = r.json()
             if (run.get("run_attempt"), run["status"], run["conclusion"]) != (attempt, "completed", "failure"):
                 raise BuildError("The run changed on GitHub. Choose Check GitHub again.")
-            r = await c.post(f"{repo_url}/actions/jobs/{job_id}/rerun")
-            r.raise_for_status()
+            try:
+                r = await c.post(f"{repo_url}/actions/jobs/{job_id}/rerun")
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                raise     # GitHub never heard of it
+            except httpx.TransportError:
+                r = None
+            unsure = r is None or r.status_code >= 500    # it may have started all the same, so watch for it
+            if r is not None and r.status_code in (403, 422):   # not only the token: an old run can't be rerun
+                try:
+                    reason = r.json()["message"]
+                except (ValueError, KeyError, TypeError):
+                    reason = r.text[:200]
+                raise BuildError(f"GitHub refused the retry: {reason} (If that's about access, "
+                                 "the token needs Actions read and write on the build repo.)")
+            if not unsure:
+                r.raise_for_status()
             _resume_watch(build, expected_attempt=attempt + 1)
+            if unsure:
+                raise BuildError("GitHub didn't confirm the retry. Checking the run to find out.")
     except (httpx.HTTPStatusError, httpx.TransportError) as e:
         raise BuildError(friendly(e)) from None
     finally:
-        _packaging_requests.discard(build_id)
+        _retrying.discard(build_id)
 
 
 async def cancel_build(build_id: str) -> dict:
@@ -395,7 +416,8 @@ async def _packaging_state(c: httpx.AsyncClient, build: dict, run: dict) -> tupl
             if retry or run["status"] != "completed" or (
                 isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500
             ):
-                return False, None  # job detail is optional; keep watching the workflow
+                # job detail is optional; keep watching the workflow, and keep what was last known
+                return run["status"] != "completed" and bool(build.get("waiting_for_mac")), None
             await asyncio.sleep(POLL_SECONDS)
     if not any(j["name"] == "tweak" and j["conclusion"] == "success" for j in jobs):
         return False, None

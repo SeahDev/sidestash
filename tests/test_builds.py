@@ -278,3 +278,41 @@ class PackagingRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed_job_lookups, 1)
         self.assertEqual(seen_waiting, [False, True, False, False, False])
         self.assertEqual(build["conclusion"], "success")
+
+    def failed_packaging(self, id_):
+        return {"id": id_, "fork": "owner/builds", "workflow": "ytkace.yml", "bundleIdentifier": "a.b",
+                "status": "failed", "run_id": 42, "packaging_job_id": 8, "packaging_attempt": 2,
+                "inputs": {}, "started": builds.now_iso()}
+
+    async def test_unanswered_packaging_retry_is_still_followed(self):
+        for answer in (httpx.ReadTimeout("no answer"), httpx.Response(502)):
+            build = self.failed_packaging("unanswered")
+
+            def github(request):
+                if request.method == "GET":
+                    return httpx.Response(200, json={"status": "completed", "conclusion": "failure", "run_attempt": 2})
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(github))
+            with (patch.object(builds.httpx, "AsyncClient", return_value=client),
+                  patch.object(builds, "watch") as watch):
+                with self.assertRaisesRegex(builds.BuildError, "Checking the run"):
+                    await builds.retry_packaging(build)
+            watch.assert_called_once_with(build)
+            self.assertEqual((build["status"], build["expected_attempt"]), ("in_progress", 3))
+
+    async def test_packaging_cannot_be_retried_while_try_again_is_starting(self):
+        build = self.failed_packaging("trying-again")
+
+        async def starting(*args):
+            with self.assertRaisesRegex(builds.BuildError, "already being retried"):
+                await builds.retry_packaging(build)
+            return {}
+
+        with (patch.object(builds.store, "find_build", return_value=build),
+              patch.object(builds, "start_build", side_effect=starting) as start,
+              patch.object(builds.httpx, "AsyncClient", side_effect=AssertionError("Unexpected GitHub request"))):
+            await builds.retry_build(build["id"])
+        start.assert_awaited_once()
