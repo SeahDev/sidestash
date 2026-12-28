@@ -928,12 +928,6 @@ async def retry_watch(build_id: str):
     b = store.find_build(build_id)
     if not b:
         raise HTTPException(404)
-    if b["status"] == "done":
-        raise HTTPException(400, "This build was already published. Its GitHub artifacts may have been removed.")
-    if b["status"] == "importing":
-        raise HTTPException(400, "This build is already being published.")
-    if b.get("pending"):
-        raise HTTPException(400, "This build never reached GitHub. Use Try again.")
     try:
         builds.recheck(b)
     except builds.BuildError as e:

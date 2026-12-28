@@ -63,6 +63,8 @@ def friendly(e: Exception) -> str:
 
 
 def _set(build: dict, **kw):
+    if kw.get("status") in ("done", "failed", "importing"):
+        kw.update(waiting_for_mac=False, expected_attempt=None)   # only a running build waits on these
     build.update(kw)
     build["updated"] = now_iso()
     store.save()
@@ -227,8 +229,7 @@ async def retry_build(build_id: str, base: str = "", acquire: bool = False) -> d
         raise BuildError("That build isn't in the history any more.")
     if old["status"] != "failed":
         raise BuildError("Only a failed build can be tried again.")
-    if build_id in _packaging_requests:
-        raise BuildError("GitHub is already being asked to retry packaging.")
+    _check_not_retrying(build_id)
     inputs = old.get("inputs") or {}
     try:
         uploads.check_links(inputs.values())
@@ -239,9 +240,19 @@ async def retry_build(build_id: str, base: str = "", acquire: bool = False) -> d
     return await start_build(old["bundleIdentifier"], inputs, base, acquire, old.get("links") if same else None)
 
 
-def recheck(build: dict):
-    if build["id"] in _packaging_requests:
+def _check_not_retrying(build_id: str):
+    if build_id in _packaging_requests:
         raise BuildError("GitHub is already being asked to retry packaging.")
+
+
+def recheck(build: dict):
+    if build["status"] == "done":
+        raise BuildError("This build was already published. Its GitHub artifacts may have been removed.")
+    if build["status"] == "importing":
+        raise BuildError("This build is already being published.")
+    if build.get("pending"):
+        raise BuildError("This build never reached GitHub. Use Try again.")
+    _check_not_retrying(build["id"])
     if build["status"] != "failed":
         raise BuildError("This build is already being checked.")
     _resume_watch(build)
@@ -260,8 +271,7 @@ async def retry_packaging(build: dict):
     job_id, attempt = build.get("packaging_job_id"), build.get("packaging_attempt")
     if build["status"] != "failed" or not job_id or not attempt or not build.get("run_id"):
         raise BuildError("Packaging can only be retried after GitHub cancels it while waiting for a Mac.")
-    if build_id in _packaging_requests:
-        raise BuildError("GitHub is already being asked to retry packaging.")
+    _check_not_retrying(build_id)
     try:
         uploads.check_links([*(build.get("inputs") or {}).values(), *(build.get("links") or {}).values()])
     except LookupError:
@@ -314,7 +324,7 @@ async def cancel_build(build_id: str) -> dict:
             watch(build)   # couldn't cancel it, so keep following it
             raise BuildError("GitHub didn't cancel the run: " +
                              friendly(httpx.HTTPStatusError("", request=r.request, response=r)))
-    _set(build, status="failed", conclusion="cancelled", error="Cancelled.", waiting_for_mac=False)
+    _set(build, status="failed", conclusion="cancelled", error="Cancelled.")
     return build
 
 
@@ -442,21 +452,20 @@ async def _watch(build: dict):
                         if run["status"] != build["status"] or waiting != bool(build.get("waiting_for_mac")) or expected:
                             _set(build, status=run["status"], waiting_for_mac=waiting, expected_attempt=None)
                     elif job_id:
-                        _set(build, status="failed", conclusion="failure", waiting_for_mac=False, expected_attempt=None,
+                        _set(build, status="failed", conclusion="failure",
                              packaging_job_id=job_id, packaging_attempt=run["run_attempt"],
                              error="GitHub cancelled packaging before a Mac runner picked it up.")
                         return
                     elif run["conclusion"] == "cancelled":
-                        _set(build, status="failed", conclusion="cancelled", waiting_for_mac=False, expected_attempt=None,
-                             error="Cancelled on GitHub.")
+                        _set(build, status="failed", conclusion="cancelled", error="Cancelled on GitHub.")
                         return
                     elif run["conclusion"] != "success":
-                        _set(build, status="failed", conclusion=run["conclusion"], waiting_for_mac=False, expected_attempt=None,
+                        _set(build, status="failed", conclusion=run["conclusion"],
                              error=f"Workflow finished with '{run['conclusion']}'. Open the run on GitHub for the log.")
                         # Keep the uploaded IPA so you can try again; it expires on its own.
                         return
                     else:
-                        _set(build, status="importing", conclusion="success", waiting_for_mac=False, expected_attempt=None)
+                        _set(build, status="importing", conclusion="success")
                         await _import_artifacts(c, build)
                         return
                 await asyncio.sleep(POLL_SECONDS)

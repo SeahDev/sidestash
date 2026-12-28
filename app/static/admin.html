@@ -505,7 +505,7 @@ function buildSteps(b){
   const a = S.apps[b.bundleIdentifier] || {}, store = fromStore(b), failed = b.status==="failed";
   const names = [...(b.vault ? ["Unlock the App Store vault"] : []),
     ...(store ? [`Get ${baseName(a)}${b.got?" "+b.got:""}`] : []),
-    b.waiting_for_mac && !failed ? "Waiting for a GitHub Mac runner" : "Build on GitHub", "Publish to the source"];
+    b.waiting_for_mac ? "Waiting for a GitHub Mac runner" : "Build on GitHub", "Publish to the source"];
   const build = names.length - 2;
   const at = b.status==="done" ? names.length : b.pending ? (b.vault==="unlocked" ? 1 : 0) + (failed && b.got ? 1 : 0) : b.status==="importing" || (failed && b.conclusion==="success") ? build+1 : build;
   return {names, at, failed};
@@ -1325,11 +1325,13 @@ document.addEventListener("click", async e => {
   const btn = e.target.closest("[data-cancel], [data-retry], [data-retry-packaging]"); if(!btn) return;
   const {cancel, retry, retryPackaging} = btn.dataset;
   if(cancel && !confirm("Cancel this build?\n\nIts run on GitHub is cancelled too, if it has started.")) return;
-  const action = cancel ? "cancel" : retryPackaging ? "retry-packaging" : "retry";
+  const [id, action, done] = cancel ? [cancel, "cancel", "Build cancelled"]
+    : retryPackaging ? [retryPackaging, "retry-packaging", "Packaging queued on GitHub"]
+    : [retry, "retry", "Checking the run again"];
   btn.disabled = true;
   try{
-    await api(`/api/builds/${cancel || retryPackaging || retry}/${action}`, {method:"POST"});
-    toast(cancel ? "Build cancelled" : retryPackaging ? "Packaging queued on GitHub" : "Checking the run again");
+    await api(`/api/builds/${id}/${action}`, {method:"POST"});
+    toast(done);
   }
   catch(err){ toast(err.message, true); btn.disabled = false }
   refreshLive();
