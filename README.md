@@ -1,7 +1,10 @@
 # Sidestash
 
-A self-hosted AltStore source plus an admin dashboard, for tweaked apps you
-build yourself or in your fork of a tweak's repo. Works with any .ipa.
+Sidestash hosts your iOS apps as an AltStore source. Upload an IPA you already
+have, or connect a GitHub Actions workflow to build and publish new versions.
+Uploading an existing IPA needs only Sidestash and a dashboard password.
+
+![Sidestash dashboard showing three example apps and the source URL](docs/dashboard.png)
 
 - **Public:** `/source.json` (AltStore v2 format, with the flat legacy fields
   most signer apps also read), `/ipa/...` downloads, and a small landing page at `/`.
@@ -18,8 +21,8 @@ build yourself or in your fork of a tweak's repo. Works with any .ipa.
 
 Packaging an iOS tweak usually needs macOS (`xcrun`, codesigning, or a job on
 `macos-latest`). A Linux container can't do that, so the server orchestrates and
-GitHub builds. Forks of public repos get free Actions minutes, macOS included.
-Your Mac stays the fallback (see below).
+GitHub builds. Check the runner availability and Actions limits for your
+build repository. Your Mac stays the fallback (see below).
 
 ## 1. Try it on your Mac
 
@@ -30,17 +33,26 @@ Your Mac stays the fallback (see below).
 4. Run `./run-local.sh` again and open http://localhost:8686/admin. Sign in with
    `ADMIN_USER` and `ADMIN_PASSWORD`; your password manager can save them.
    If macOS asks whether Python may accept incoming connections, allow it.
+5. Open **Add app**, drop an .ipa you can distribute, and open
+   `http://localhost:8686/` to see the published listing.
+
+Use a unique password for setup. If it contains spaces, `$`, or `#`,
+put it in single quotes in `.env` (for example, `ADMIN_PASSWORD='your own passphrase'`).
+An empty password or the old sample value `change-me` leaves dashboard sign-in disabled
+until you set a valid password or restore your saved password file.
 
 Stop it with Ctrl-C. Everything it stores goes in `./data`.
 
-Builds work from the Mac too: the server only makes outgoing requests to
-GitHub, so nothing needs to be exposed. To test the source on your iPhone, add
-`http://<mac-ip>:8686/source.json` while on the same Wi-Fi. Some signer apps
-insist on HTTPS; if FlareStore refuses the plain-http URL, that part waits for
-the Unraid setup.
+To test the source on your iPhone, add `http://<mac-ip>:8686/source.json` while
+on the same Wi-Fi. If your signer requires HTTPS, use an HTTPS address on a
+reverse proxy or tunnel. You can run GitHub builds from your Mac too. If
+GitHub needs to fetch a build input hosted by Sidestash, expose the
+[`/base/` download path](#3-expose-only-the-public-part) at your public address.
 
-Prefer Docker? With Docker Desktop or OrbStack running, `docker compose up --build`
-uses the same `.env` and stores data in `./data`.
+Prefer Docker? With Docker Desktop or OrbStack running, copy `.env.example` to
+`.env` if you haven't already, fill in `ADMIN_PASSWORD` and `PUBLIC_URL`, then run
+`docker compose up --build`. Open the same dashboard at http://localhost:8686/admin.
+Docker Compose stores data in `./data` by default.
 
 ## 2. Move it to Unraid
 
@@ -56,7 +68,10 @@ public, or log Unraid into GHCR). Copy [`unraid/sidestash.xml`](unraid/sidestash
 to `/boot/config/plugins/dockerMan/templates-user/my-sidestash.xml`, then
 Docker › Add Container › Template: sidestash. It maps port 8686, `/data` to
 `/mnt/user/appdata/sidestash`, and has a field for each variable below. In a fork,
-change the image name and the URLs in it to your own.
+change the image name and the URLs in it to your own. The workflow tests both
+components before publishing. Each image is also tagged with its commit SHA.
+To pin a deployment, use that tag in the template's Repository field instead
+of `latest`. Keep a data backup from the same version for rolling back.
 
 | Variable | What it's for |
 |---|---|
@@ -75,7 +90,7 @@ change the image name and the URLs in it to your own.
 ## 3. Expose only the public part
 
 The dashboard has a password, but there's no reason to put it on the internet.
-Forward only these paths publicly: `/`, `/source.json`, `/apps.json`, `/ipa/`,
+Forward only these paths publicly: `/`, `/source.json`, `/apps.json`, `/playcover.json` (for PlayCover), `/ipa/`,
 `/icons/`, `/fonts/`, the favicons (`/favicon.ico`, `/favicon.svg`,
 `/apple-touch-icon.png`), and `/base/` if you upload decrypted IPAs for builds (GitHub
 downloads them from there). Use the LAN address (`http://<unraid-ip>:8686/admin`) or
@@ -86,7 +101,7 @@ Cloudflare Tunnel example (`config.yml`):
 ```yaml
 ingress:
   - hostname: apps.example.com
-    path: ^/(source\.json|apps\.json|favicon\.(ico|svg)|apple-touch-icon(-precomposed)?\.png|ipa/.*|icons/.*|fonts/.*|base/.*)?$
+    path: ^/(source\.json|apps\.json|playcover\.json|favicon\.(ico|svg)|apple-touch-icon(-precomposed)?\.png|ipa/.*|icons/.*|fonts/.*|base/.*)?$
     service: http://192.168.1.10:8686
   - service: http_status:404
 ```
@@ -112,7 +127,8 @@ out: those links are private and marked never to be cached.
    - **A fork of the tweak's repo**, using its own workflow. Enable Actions in
      the fork (GitHub turns them off in new forks).
 2. In the dashboard, open **Add app**. Either drop an .ipa you already have, or
-   enter the base app's bundle ID, a name and the original repo.
+   enter the bundle ID your build produces, a name and the original repo.
+   If the App Store base app has a different bundle ID, set it under **Listing**.
 3. On the app's page, under **Build**, fill in the **Build repo**, the **Workflow file**
    (the one in `.github/workflows` that builds the IPA) and the **Branch**. Sidestash
    reads the workflow's inputs and shows them as fields.
@@ -126,7 +142,17 @@ out: those links are private and marked never to be cached.
    that's where Sidestash picks it up. Artifacts with "deb" in their name are skipped.
 
 Then press **Start build**. The run panel next to it shows each stage and links
-to the log on GitHub. When it finishes, the new version appears under Versions.
+to the log on GitHub. Sidestash publishes IPAs from the confirmed run once
+their bundle IDs match the app you built. The new version appears under
+**Versions**. GitHub keeps the artifacts according to the repository's
+retention settings. Anyone signed in to GitHub with read access to the
+build repo can download them while they last. Use a short `retention-days`
+on your artifact upload step to limit public availability and storage use
+in private repos. [GitHub artifact retention](https://docs.github.com/en/actions/tutorials/store-and-share-data#configuring-a-custom-artifact-retention-period)
+
+If the dispatch response gets lost, look for the run in the repository's
+**Actions** tab before starting another build. You can download the correct
+IPA there and upload it to Sidestash yourself.
 
 If a run fails before it builds anything, check the runner images in the
 workflow: a `runs-on` image that doesn't exist leaves the run queued, and
@@ -251,7 +277,7 @@ passphrase they had then. The passphrase can't be recovered; if you lose it, run
 `appstore forget` and set it up again.
 
 ipatool depends on Apple's private systems, so it stops working now and then until it's updated.
-Upload .ipa always works.
+You can still upload an existing IPA from the dashboard while the companion is unavailable.
 
 ## 5. Building on your Mac instead
 
@@ -259,8 +285,12 @@ Build as the tweak's README describes, then either drag the .ipa onto the
 dashboard or run:
 
 ```sh
-SIDESTASH_URL=http://192.168.1.10:8686 SIDESTASH_TOKEN=<ADMIN_TOKEN> \
+printf 'Paste your ADMIN_TOKEN: '
+read -rs SIDESTASH_TOKEN
+printf '\n'
+SIDESTASH_URL=http://192.168.1.10:8686 SIDESTASH_TOKEN="$SIDESTASH_TOKEN" \
   ./scripts/upload.sh packages/MyTweak_1.4.0_MyApp_2.3.1.ipa "Built with FLEX"
+unset SIDESTASH_TOKEN
 ```
 
 **File names.** The IPA only records the base app's version, so the tweak's
@@ -308,11 +338,21 @@ scheme with a short content hash added, e.g. `Sparkle_1.6.1_Instagram_454.1.0_09
 
 ## Backups
 
-Everything lives in `/data`: `db.json` (settings, versions, news), the IPAs,
-the images, `session.key` and `admin.json` (your password's hash). On Unraid, include the Sidestash appdata folder in
-the **Appdata Backup** plugin. **Source → Data → Backup** in the dashboard
-downloads `db.json` and the images as a zip, without the IPAs (GitHub can build
-those again).
+For a full backup, stop Sidestash and copy its entire `/data` volume, including
+`db.json`, IPAs, images, and the dashboard's password and session files. On the
+Mac that is `./data`. On Unraid, include the mapped folder in the **Appdata
+Backup** plugin. Save your deployment settings separately. If you use the App
+Store companion, stop it and back up its separate `/data` volume too. You'll
+need the vault passphrase from the time of that backup.
+
+To restore, stop the services, restore the saved volumes to their original
+mounts with the original ownership, then restart with the deployment settings
+and image versions from the backup. If the public address changed, update
+`PUBLIC_URL`.
+
+**Source → Data → Metadata export** downloads a ZIP of source data and images.
+It leaves out IPAs, password and session files, and some build inputs used for
+App Store downloads. Use a full volume backup for recovery.
 
 ## Things to know
 
@@ -330,11 +370,20 @@ those again).
   modified IPAs. Decrypted IPAs you upload for builds are never listed: each
   has a long random link and is deleted when a build that used it works, or
   after `UPLOAD_LINK_HOURS`.
+- **Hide from source** removes a version from the listing. Its direct download
+  URL still works. Deleting the version removes the origin file. To withdraw
+  cached copies from a CDN you run, also purge the IPA URL there. Remove any
+  copies still stored as GitHub Actions artifacts separately. Copies people
+  already downloaded or cached can remain.
 - **Not affiliated** with Apple, AltStore, or the authors of any tweak or app
   you use it with.
 - **No warranty.** This is a personal project; it comes as is.
-- **The Docker image is published** to GHCR by `.github/workflows/docker.yml`
-  on every push to `main`. It contains only the code, never `.env` or `/data`.
+- **The Docker image** contains the app code. Your `.env` and `/data` stay on your server.
 - **Fonts:** SF Pro and SF Mono, bundled as web fonts in `app/static/fonts` so every
   device gets them. `scripts/build-fonts.py` rebuilds them from the fonts installed on a Mac.
-- Data lives in `/data`: `db.json`, `ipas/`, `icons/`, `uploads/`. Back up that folder.
+
+## License
+
+[MIT](LICENSE) for Sidestash's own code. It does not cover Apple's SF Pro and SF Mono
+font files in `app/static/fonts`, which remain under Apple's terms, or the
+third-party tools the App Store container downloads, which keep their own licenses.

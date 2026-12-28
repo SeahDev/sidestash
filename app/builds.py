@@ -18,13 +18,13 @@ import httpx
 from . import appstore, uploads
 from .enrich import API, GITHUB_TOKEN, gh_headers
 from .ingest import ingest
-from .ipa import INFO_RE
+from .ipa import INFO_RE, inspect_ipa
 from .store import TMP_DIR, new_id, now_iso, save_stream, store
 
 log = logging.getLogger("builds")
 POLL_SECONDS = 30
 TIMEOUT = dt.timedelta(hours=3)
-NO_RUN = dt.timedelta(minutes=15)  # how long GitHub may take to list a new run
+RETRY_WAIT = dt.timedelta(minutes=15)  # how long GitHub may take to list a packaging retry
 UNLOCK_POLL = 3  # seconds between looks at a locked vault
 MAX_MISSES = 10  # failed polls in a row (about 5 minutes) before a build is marked failed
 PLAIN_FILES = {".txt", ".log", ".md", ".json", ".xml", ".html", ".plist", ".yml", ".yaml", ".csv", ".sha256"}
@@ -32,6 +32,10 @@ DEB = re.compile(r"(?<![a-z0-9])debs?(?![a-z0-9])")   # "package-deb", but not "
 DAMAGED = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError)   # what zipfile raises for one
 _tasks: dict[str, asyncio.Task] = {}
 _retrying: set[str] = set()   # failed builds with a retry being sent
+
+
+UNCONFIRMED_RUN = ("GitHub didn't confirm which run belongs to this build. Check the repository's Actions tab "
+                   "before trying again, or download the correct IPA there and upload it in Sidestash.")
 
 
 class BuildError(Exception):
@@ -128,7 +132,8 @@ async def start_build(bundle_id: str, inputs: dict, base: str = "", acquire: boo
     cfg["inputs"] = {**cfg.get("inputs", {}), **inputs}  # remember what you last used
     del store.data["builds"][30:]
     store.save()
-    watch(build)
+    if build["status"] != "failed":
+        watch(build)
     return build
 
 
@@ -180,18 +185,8 @@ async def _dispatch(build: dict) -> None:
     """Start the workflow run."""
     fork, wf = build["fork"], build["workflow"]
     async with httpx.AsyncClient(timeout=30, headers=gh_headers(), follow_redirects=True) as c:
-        # The newest run before this one, so the fallback in _find_run can match
-        # by run ID instead of by time (the server's clock may not agree with GitHub's).
-        after_run_id = None
-        try:
-            prev = await c.get(f"{API}/repos/{fork}/actions/workflows/{wf}/runs", params={"per_page": 1})
-            if prev.status_code == 200:
-                runs = prev.json().get("workflow_runs", [])
-                after_run_id = runs[0]["id"] if runs else 0
-        except (httpx.HTTPError, ValueError, KeyError):
-            pass
-        # Saved before asking, so a restart looks for this run and never starts a second one.
-        _set(build, pending=False, status="starting", after_run_id=after_run_id, dispatched=now_iso())
+        # Persist this before sending the request so a restart never dispatches it twice.
+        _set(build, pending=False, status="starting", dispatched=now_iso())
         try:
             r = await c.post(f"{API}/repos/{fork}/actions/workflows/{wf}/dispatches",
                              json={"ref": build["ref"], "inputs": {**build["inputs"], **build.get("links", {})},
@@ -201,9 +196,9 @@ async def _dispatch(build: dict) -> None:
             raise BuildError(friendly(e)) from None
         except httpx.TransportError as e:
             r = None
-            log.warning("build %s: no answer from GitHub (%s), looking for its run", build["id"], type(e).__name__)
-    if r is None or r.status_code >= 500:    # it may have started all the same, so look before anything starts another
-        _set(build, status="queued")
+            log.warning("build %s: no answer from GitHub (%s)", build["id"], type(e).__name__)
+    if r is None or r.status_code >= 500:
+        _set(build, status="failed", error=UNCONFIRMED_RUN)
         return
     if r.status_code not in (200, 204):
         _set(build, pending=True)
@@ -211,15 +206,16 @@ async def _dispatch(build: dict) -> None:
             raise BuildError(f"GitHub refused the inputs or branch: {r.json().get('message', r.text[:200])}")
         raise BuildError(friendly(httpx.HTTPStatusError("", request=r.request, response=r)))
 
-    # With return_run_details, GitHub answers with the new run's ID (200). A 204 with
-    # no body leaves it to _find_run.
+    # Only the run ID returned by the dispatch itself proves which run belongs to this build.
     try:
         run = r.json() if r.status_code == 200 else {}
     except ValueError:
         run = {}
-    run_id = run.get("workflow_run_id")
-    # only a run GitHub named is certainly ours; _find_run's match is a good guess
-    _set(build, status="queued", run_id=run_id, run_url=run.get("html_url"), run_confirmed=bool(run_id))
+    run_id = run.get("workflow_run_id") if isinstance(run, dict) else None
+    if type(run_id) is not int or run_id <= 0:
+        _set(build, status="failed", error=UNCONFIRMED_RUN)
+        return
+    _set(build, status="queued", run_id=run_id, run_url=run.get("html_url"), run_confirmed=True)
 
 
 async def retry_build(build_id: str, base: str = "", acquire: bool = False) -> dict:
@@ -251,11 +247,13 @@ def _check_not_retrying(build_id: str):
 
 def recheck(build: dict):
     if build["status"] == "done":
-        raise BuildError("This build was already published. Its GitHub artifacts may have been removed.")
+        raise BuildError("This build was already published.")
     if build["status"] == "importing":
         raise BuildError("This build is already being published.")
     if build.get("pending"):
         raise BuildError("This build never reached GitHub. Use Try again.")
+    if not build.get("run_confirmed") or not build.get("run_id"):
+        raise BuildError(UNCONFIRMED_RUN)
     _check_not_retrying(build["id"])
     if build["status"] != "failed":
         raise BuildError("This build is already being checked.")
@@ -276,6 +274,8 @@ async def retry_packaging(build: dict):
     job_id, attempt = build.get("packaging_job_id"), build.get("packaging_attempt")
     if build["status"] != "failed" or not job_id or not attempt or not build.get("run_id"):
         raise BuildError("Packaging can only be retried after GitHub cancels it while waiting for a Mac.")
+    if not build.get("run_confirmed"):
+        raise BuildError(UNCONFIRMED_RUN)
     _check_not_retrying(build_id)
     try:
         uploads.check_links([*(build.get("inputs") or {}).values(), *(build.get("links") or {}).values()])
@@ -327,8 +327,8 @@ async def cancel_build(build_id: str) -> dict:
         raise BuildError("The build already worked and is being published. Wait a moment.")
     if build["status"] == "starting":     # stopping now could leave a run nobody is watching
         raise BuildError("The build is just starting on GitHub. Try again in a moment.")
-    if not build.get("pending") and not build["run_id"]:     # it would run on, with nobody watching
-        raise BuildError("GitHub hasn't shown this build's run yet, so it can't be cancelled. Try again in a minute.")
+    if not build.get("pending") and (not build.get("run_confirmed") or not build.get("run_id")):
+        raise BuildError(UNCONFIRMED_RUN)
     task = _tasks.pop(build_id, None)
     if task and not task.done():
         task.cancel()
@@ -373,30 +373,6 @@ def _sent(build: dict) -> dt.datetime:
     return _parse(build.get("dispatched") or build["started"])
 
 
-async def _find_run(c: httpx.AsyncClient, build: dict) -> dict | None:
-    r = await c.get(f"{API}/repos/{build['fork']}/actions/workflows/{build['workflow']}/runs",
-                    params={"event": "workflow_dispatch", "per_page": 10})
-    r.raise_for_status()
-    # read after asking, and the caller saves the match right away, so two builds never take the same run
-    claimed = {b["run_id"] for b in store.data["builds"] if b["run_id"]}
-    if any(b["status"] == "starting" and (b["fork"], b["workflow"]) == (build["fork"], build["workflow"])
-           for b in store.data["builds"] if b is not build):
-        return None     # a new run may be that build's, and GitHub is about to say so
-    after = build.get("after_run_id")
-    branch = re.sub(r"^refs/(heads|tags)/", "", build.get("ref") or "")     # not saved by older versions
-    # Without a run ID from before the dispatch, match by time, allowing for the
-    # server's clock running a couple of minutes ahead of GitHub's.
-    since = _sent(build) - dt.timedelta(minutes=2)
-    for run in sorted(r.json().get("workflow_runs", []), key=lambda x: x["id"]):
-        if run["id"] in claimed or (branch and run.get("head_branch") not in (None, branch)):
-            continue
-        if run.get("created_at") and _parse(run["created_at"]) > _sent(build) + NO_RUN:
-            continue     # started long after this build asked for one
-        if run["id"] > after if after is not None else _parse(run["created_at"]) >= since:
-            return run
-    return None
-
-
 async def _packaging_state(c: httpx.AsyncClient, build: dict, run: dict) -> tuple[bool, int | None]:
     # YTKACE has separate tweak and ipa jobs. Other workflows can use different job layouts.
     attempt = run.get("run_attempt")
@@ -434,18 +410,18 @@ async def _watch(build: dict):
         if build.get("pending"):
             await _get_apps(build)
             await _dispatch(build)
-        elif build["status"] == "starting":     # a restart cut _dispatch off
-            _set(build, status="queued")
+        if build["status"] == "failed":
+            return
+        if not build.get("run_confirmed") or not build.get("run_id"):
+            _set(build, status="failed", error=UNCONFIRMED_RUN)
+            return
         async with httpx.AsyncClient(timeout=60, headers=gh_headers(), follow_redirects=True) as c:
             misses = 0
             while _sent(build) + TIMEOUT > _now():
                 try:
-                    if build["run_id"]:
-                        r = await c.get(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}")
-                        r.raise_for_status()
-                        run = r.json()
-                    else:
-                        run = await _find_run(c, build)
+                    r = await c.get(f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}")
+                    r.raise_for_status()
+                    run = r.json()
                     misses = 0
                 except (httpx.HTTPStatusError, httpx.TransportError) as e:
                     # A run GitHub just created can 404 for a moment, and GitHub has
@@ -457,39 +433,33 @@ async def _watch(build: dict):
                     log.warning("build %s: polling run %s failed (%s), retrying", build["id"], build["run_id"], code or type(e).__name__)
                     await asyncio.sleep(POLL_SECONDS)
                     continue
-                if not build["run_id"]:
-                    if run:
-                        _set(build, run_id=run["id"], run_url=run["html_url"], status=run["status"])
-                    elif _sent(build) + NO_RUN < _now():
-                        raise BuildError("GitHub never listed a run for this build. Check its Actions page before you try again.")
+                expected = build.get("expected_attempt")
+                if expected and (run.get("run_attempt") or 0) < expected:
+                    if _sent(build) + RETRY_WAIT < _now():
+                        raise BuildError("GitHub hasn't listed the packaging retry. Choose Check GitHub again.")
+                    await asyncio.sleep(POLL_SECONDS)
+                    continue  # GitHub can briefly return the previous attempt after accepting a retry
+                waiting, job_id = await _packaging_state(c, build, run)
+                if run["status"] != "completed":
+                    if run["status"] != build["status"] or waiting != bool(build.get("waiting_for_mac")) or expected:
+                        _set(build, status=run["status"], waiting_for_mac=waiting, expected_attempt=None)
+                elif job_id:
+                    _set(build, status="failed", conclusion="failure",
+                         packaging_job_id=job_id, packaging_attempt=run["run_attempt"],
+                         error="GitHub cancelled packaging before a Mac runner picked it up.")
+                    return
+                elif run["conclusion"] == "cancelled":
+                    _set(build, status="failed", conclusion="cancelled", error="Cancelled on GitHub.")
+                    return
+                elif run["conclusion"] != "success":
+                    _set(build, status="failed", conclusion=run["conclusion"],
+                         error=f"Workflow finished with '{run['conclusion']}'. Open the run on GitHub for the log.")
+                    # Keep the uploaded IPA so you can try again; it expires on its own.
+                    return
                 else:
-                    expected = build.get("expected_attempt")
-                    if expected and (run.get("run_attempt") or 0) < expected:
-                        if _sent(build) + NO_RUN < _now():
-                            raise BuildError("GitHub hasn't listed the packaging retry. Choose Check GitHub again.")
-                        await asyncio.sleep(POLL_SECONDS)
-                        continue  # GitHub can briefly return the previous attempt after accepting a retry
-                    waiting, job_id = await _packaging_state(c, build, run)
-                    if run["status"] != "completed":
-                        if run["status"] != build["status"] or waiting != bool(build.get("waiting_for_mac")) or expected:
-                            _set(build, status=run["status"], waiting_for_mac=waiting, expected_attempt=None)
-                    elif job_id:
-                        _set(build, status="failed", conclusion="failure",
-                             packaging_job_id=job_id, packaging_attempt=run["run_attempt"],
-                             error="GitHub cancelled packaging before a Mac runner picked it up.")
-                        return
-                    elif run["conclusion"] == "cancelled":
-                        _set(build, status="failed", conclusion="cancelled", error="Cancelled on GitHub.")
-                        return
-                    elif run["conclusion"] != "success":
-                        _set(build, status="failed", conclusion=run["conclusion"],
-                             error=f"Workflow finished with '{run['conclusion']}'. Open the run on GitHub for the log.")
-                        # Keep the uploaded IPA so you can try again; it expires on its own.
-                        return
-                    else:
-                        _set(build, status="importing", conclusion="success")
-                        await _import_artifacts(c, build)
-                        return
+                    _set(build, status="importing", conclusion="success")
+                    await _import_artifacts(c, build)
+                    return
                 await asyncio.sleep(POLL_SECONDS)
             _set(build, status="failed", error="Gave up waiting after 3 hours.")
     except appstore.AppStoreError as e:
@@ -503,7 +473,6 @@ async def _watch(build: dict):
 
 
 async def _import_artifacts(c: httpx.AsyncClient, build: dict):
-    artifact_api = f"{API}/repos/{build['fork']}/actions/artifacts"
     run_artifacts = f"{API}/repos/{build['fork']}/actions/runs/{build['run_id']}/artifacts"
     artifacts = []
     page = 1
@@ -517,58 +486,68 @@ async def _import_artifacts(c: httpx.AsyncClient, build: dict):
     if not artifacts:
         raise BuildError("No artifacts are available for this run. They may have expired or been removed. Start a new build.")
 
-    imported, seen = [], []
-    for art in artifacts:
-        if DEB.search(art["name"].lower()) and not art["name"].lower().endswith((".ipa", ".tipa")):
-            continue
-        zpath = TMP_DIR / f"artifact-{art['id']}.zip"
-        try:
-            async with c.stream("GET", art["archive_download_url"]) as resp:
-                if resp.status_code in (404, 410):
-                    raise BuildError("An artifact is no longer available from GitHub. Start a new build.")
-                resp.raise_for_status()
-                await save_stream(resp.aiter_bytes(1 << 20), zpath)
-            found, names = await asyncio.to_thread(_extract_ipas, zpath, art["name"])
-        except DAMAGED:
-            # An unzipped upload keeps its file name, so a log.txt can be skipped. Anything
-            # else should have opened: stop here, with every artifact still on GitHub.
-            with open(zpath, "rb") as f:
-                looks_zipped = f.read(2) == b"PK"
-            if looks_zipped or Path(art["name"]).suffix.lower() not in PLAIN_FILES:
-                raise BuildError(f"The artifact '{art['name']}' is damaged or didn't download fully. Try the import again.") from None
-            found, names = [], [f"{art['name']} (not a zip file)"]
-        finally:
-            zpath.unlink(missing_ok=True)
-        seen += names
-        try:
-            for ipa_path, name in found:
-                v = await ingest(ipa_path, name, origin=f"actions:{build['run_id']}")
-                imported.append({"version": v["version"], "file": name, "duplicate": v.get("duplicate", False)})
-        finally:
-            for ipa_path, _ in found:   # the ones after a failure; the rest were moved
-                ipa_path.unlink(missing_ok=True)
+    candidates, seen = [], []
+    imported = []
+    try:
+        for art in artifacts:
+            if DEB.search(art["name"].lower()) and not art["name"].lower().endswith((".ipa", ".tipa")):
+                continue
+            zpath = TMP_DIR / f"artifact-{new_id()}.zip"
+            try:
+                async with c.stream("GET", art["archive_download_url"]) as resp:
+                    if resp.status_code in (404, 410):
+                        raise BuildError("An artifact is no longer available from GitHub. Start a new build.")
+                    resp.raise_for_status()
+                    await save_stream(resp.aiter_bytes(1 << 20), zpath)
+                found, names = await asyncio.to_thread(_extract_ipas, zpath, art["name"])
+            except DAMAGED:
+                # An unzipped upload keeps its file name, so a log.txt can be skipped. Anything
+                # else should have opened: stop here, with every artifact still on GitHub.
+                with open(zpath, "rb") as f:
+                    looks_zipped = f.read(2) == b"PK"
+                if looks_zipped or Path(art["name"]).suffix.lower() not in PLAIN_FILES:
+                    raise BuildError(f"The artifact '{art['name']}' is damaged or didn't download fully. Try the import again.") from None
+                found, names = [], [f"{art['name']} (not a zip file)"]
+            finally:
+                zpath.unlink(missing_ok=True)
+            candidates.extend(found)
+            seen.extend(names)
 
-    if not imported:
-        listing = ", ".join(seen[:6]) + (" …" if len(seen) > 6 else "")
-        raise BuildError(f"Artifacts downloaded, but none contained an .ipa. They held: {listing or 'nothing'}.")
-    # Save publication before removing any of the files needed to retry it.
+        if not candidates:
+            listing = ", ".join(seen[:6]) + (" …" if len(seen) > 6 else "")
+            raise BuildError(f"Artifacts downloaded, but none contained an .ipa. They held: {listing or 'nothing'}.")
+
+        # Validate the whole set before publishing any version.
+        bundle_id = build["bundleIdentifier"]
+        metadata = []
+        for ipa_path, name in candidates:
+            meta = await asyncio.to_thread(inspect_ipa, ipa_path)
+            actual = meta["bundleIdentifier"]
+            if not actual:
+                raise BuildError(f"{name} is missing a bundle ID in Info.plist.")
+            if actual != bundle_id:
+                raise BuildError(f"{name} has bundle ID {actual}; this build expects {bundle_id}. "
+                                 f"Add an app with bundle ID {actual} and set up the build on that app, "
+                                 "or change the workflow to produce the expected bundle ID.")
+            if not meta["version"]:
+                raise BuildError(f"{name} is missing a version in Info.plist.")
+            metadata.append(meta)
+        if bundle_id not in store.data["apps"]:
+            raise BuildError("This app was removed.")
+
+        for (ipa_path, name), meta in zip(candidates, metadata):
+            v = await ingest(ipa_path, name, origin=f"actions:{build['run_id']}", metadata=meta)
+            imported.append({"version": v["version"], "file": name, "duplicate": v.get("duplicate", False)})
+    finally:
+        for path, _ in candidates:
+            path.unlink(missing_ok=True)
+
     _set(build, status="done", imported=imported, cleanup_error=None)
-    if not build.get("run_confirmed"):
-        _set(build, cleanup_error="GitHub didn't confirm which run was this build's, so its files were left there. They expire on their own.")
-        return
-    # The decrypted IPA it was built from isn't needed any more.
-    uploads.remove_linked([*(build.get("inputs") or {}).values(), *(build.get("links") or {}).values()])
-    cleanup_failed = False
-    for art in artifacts:
-        try:
-            response = await c.delete(f"{artifact_api}/{art['id']}")
-            response.raise_for_status()
-        except httpx.HTTPError as e:
-            reason = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else type(e).__name__
-            log.warning("build %s: could not delete GitHub artifact %s (%s)", build["id"], art["id"], reason)
-            cleanup_failed = True
-    if cleanup_failed:
-        _set(build, cleanup_error="Some build artifacts could not be removed from GitHub.")
+    try:
+        uploads.remove_linked([*(build.get("inputs") or {}).values(), *(build.get("links") or {}).values()])
+    except OSError:
+        log.warning("build %s: could not remove the source IPA upload", build["id"])
+        _set(build, cleanup_error="The source IPA upload could not be removed. Check the server's data folder.")
 
 
 def _ipa_name(name: str) -> str:

@@ -50,7 +50,7 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 @asynccontextmanager
 async def lifespan(_app):
     if not password_.is_set():
-        logging.warning("ADMIN_PASSWORD is not set: the dashboard will refuse every login.")
+        logging.warning("ADMIN_PASSWORD is empty or still uses the old sample value. Dashboard sign-in is disabled.")
     clear_tmp()
     store.migrate()
     uploads.prune()
@@ -290,6 +290,11 @@ def source_response(request: Request, extra: dict | None = None, build=None) -> 
     if etag in [t.strip().removeprefix("W/") for t in request.headers.get("if-none-match", "").split(",")]:
         return Response(status_code=304, headers=headers)
     return Response(body, media_type="application/json", headers=headers)
+
+
+@app.get("/healthz", status_code=204, response_class=Response)
+def health():
+    return Response(status_code=204)
 
 
 @app.get("/source.json")
@@ -825,8 +830,7 @@ async def check_updates():
 
 @app.get("/api/backup", dependencies=[admin])
 def backup():
-    """Settings, versions, news and images in one zip. Not the IPAs: they're large,
-    and GitHub can build them again. Back up /data as a whole for those."""
+    """Export source metadata and images. A full backup needs the entire data volume."""
     stamp = time.strftime("%Y-%m-%d")
     out = TMP_DIR / f"backup-{new_id()}.zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:

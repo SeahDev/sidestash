@@ -14,6 +14,8 @@ from .store import DATA_DIR, write_private
 
 FILE = DATA_DIR / "admin.json"
 FROM_ENV = os.environ.get("ADMIN_PASSWORD", "")
+if FROM_ENV == "change-me":  # the old sample value is public
+    FROM_ENV = ""
 MIN, MAX = 12, 1024
 VERSION = 1      # of the file, and so of COST
 # As slow to guess as the vault's own (appstore/vault.py): the easier of the two would be the one to attack.

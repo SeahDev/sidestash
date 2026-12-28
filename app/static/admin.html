@@ -514,22 +514,25 @@ function stepsList(b){
   const {names, at, failed} = buildSteps(b);
   return `<ol class="steps">${names.map((s,i)=>`<li class="${i<at?"done":i>at?"":failed?"fail":"now"}"><span class="mark"></span><span>${esc(s)}</span></li>`).join("")}</ol>`;
 }
-const canCheck = b => b.status==="failed" && !b.pending && (b.run_id || !b.conclusion);
+const canCheck = b => b.status==="failed" && !b.pending && b.run_confirmed && b.run_id;
 // picking up a failed build's GitHub run again, for the latest build and earlier ones
 function recoverButtons(b, older){
   const attrs = older ? "data-older" : "", filled = older ? "" : " filled";
   return [
-    b.status==="failed" && b.packaging_job_id ? `<button class="pill${filled}" data-retry-packaging="${b.id}" ${attrs}>Retry packaging</button>` : "",
+    b.status==="failed" && b.run_confirmed && b.packaging_job_id ? `<button class="pill${filled}" data-retry-packaging="${b.id}" ${attrs}>Retry packaging</button>` : "",
     canCheck(b) ? `<button class="pill${b.packaging_job_id ? "" : filled}" data-retry="${b.id}" ${attrs}>Check GitHub again</button>` : "",
   ].join("");
 }
 function buildButtons(b){
   const failed = b.status==="failed", add = b.error_code==="not_owned";
+  const unconfirmed = failed && !b.pending && !(b.run_confirmed && b.run_id);
+  const actions = unconfirmed && b.fork ? `https://github.com/${b.fork.split("/").map(encodeURIComponent).join("/")}/actions` : "";
   return [
     b.status==="locked" ? `<a class="pill filled" href="/unlock" data-keep>Unlock</a>` : "",
     recoverButtons(b),
-    failed ? `<button class="pill${canCheck(b) ? "" : " filled"}" data-rerun="${b.id}" ${add?"data-acquire":""}>${add?"Add it if it's free, and try again":"Try again"}</button>` : "",
-    b.run_url ? `<a class="pill" href="${esc(b.run_url)}" target="_blank" rel="noopener">Open log on GitHub</a>` : "",
+    actions ? `<a class="pill filled" href="${actions}" target="_blank" rel="noopener">Open GitHub Actions</a>` : "",
+    failed ? `<button class="pill${canCheck(b) || unconfirmed ? "" : " filled"}" data-rerun="${b.id}" ${add?"data-acquire":""} ${unconfirmed?"data-confirm-unconfirmed":""}>${add?"Add it if it's free, and try again":"Try again"}</button>` : "",
+    b.run_confirmed && b.run_url ? `<a class="pill" href="${esc(b.run_url)}" target="_blank" rel="noopener">Open log on GitHub</a>` : "",
     ACTIVE(b) && !["importing","starting"].includes(b.status) ? `<button class="pill danger" data-cancel="${b.id}">Cancel</button>` : "",
   ].join("");
 }
@@ -918,7 +921,7 @@ function runsPanel(a){
     </div>
     ${older.length?`<div class="group-sub"><h4>Earlier builds</h4></div><ul class="history">${older.map(b=>{
       const st = b.status==="done"?'<span class="status ok">Published</span>':b.conclusion==="cancelled"?'<span class="muted">Cancelled</span>':b.status==="failed"?'<span class="status bad">Failed</span>':'<span class="status busy">Running</span>';
-      return `<li><span class="num">${fmtDate(b.started)}</span><span>${st}${b.run_url?` · <a href="${esc(b.run_url)}" target="_blank" rel="noopener">Log</a>`:""}${b.conclusion!=="cancelled" ? " "+recoverButtons(b, true) : ""}</span></li>`}).join("")}</ul>`:""}`;
+      return `<li><span class="num">${fmtDate(b.started)}</span><span>${st}${b.run_confirmed && b.run_url?` · <a href="${esc(b.run_url)}" target="_blank" rel="noopener">Log</a>`:""}${b.conclusion!=="cancelled" ? " "+recoverButtons(b, true) : ""}</span></li>`}).join("")}</ul>`:""}`;
 }
 
 /* ---------------- listing editor + preview ---------------- */
@@ -1021,7 +1024,7 @@ function versionsList(a){
       <div class="v-actions">
         <button class="pill" data-vact="edit">Edit notes</button>
         <button class="pill" data-vact="refresh">Re-pull changelogs</button>
-        <button class="pill" data-vact="toggle">${v.published?"Hide":"Publish"}</button>
+        <button class="pill" data-vact="toggle">${v.published?"Hide from source":"Publish"}</button>
         <a class="pill" href="/ipa/${esc(v.file)}">Download</a>
         <button class="pill danger" data-vact="delete">Delete</button>
       </div></li>`}).join("")}</ol>`;
@@ -1043,7 +1046,7 @@ function newAppView(){
         <label class="field wide">Type<select data-f="kind" data-kind-picker>
           <option value="tweak">Tweaked App</option>
           <option value="own">Custom App</option></select></label>
-        ${field("bundleIdentifier","Bundle ID","","com.example.app")}
+        ${field("bundleIdentifier","Bundle ID your build produces","","com.example.app")}
         ${field("name","Name","","App name")}
         ${field("github_repo","GitHub repo, for release notes","","owner/repo")}
         <div data-tweak-only style="display:contents">${field("base_app_name","Base app name","","YouTube")}</div>
@@ -1195,8 +1198,8 @@ function sourceView(){
   </section>
   <section class="shelf">${shelfHead("Data")}
     <div class="lockup-row" style="grid-template-columns:minmax(0,1fr) auto">
-      <div><div class="tool-name">Backup</div>
-        <div class="lockup-sub">Settings, versions, news and images in one zip. IPAs aren't included; back up the whole /data folder for those.</div></div>
+      <div><div class="tool-name">Metadata export</div>
+        <div class="lockup-sub">Download source metadata and images. Back up the whole /data folder to restore Sidestash and its IPAs.</div></div>
       <a class="pill" href="/api/backup" download>Download</a></div>
     <div class="lockup-row" style="grid-template-columns:minmax(0,1fr) auto;border-top:1px solid var(--sep-soft)">
       <div><div class="tool-name">Password</div>
@@ -1348,6 +1351,8 @@ document.addEventListener("click", async e => {
 document.addEventListener("click", async e => {
   const btn = e.target.closest("[data-rerun]"); if(!btn) return;
   e.preventDefault(); e.stopPropagation();
+  if(btn.hasAttribute("data-confirm-unconfirmed") &&
+     !confirm("GitHub may already have started this build. Check GitHub Actions before starting another run. Start a new run?")) return;
   btn.disabled = true;
   try{ await api(`/api/builds/${btn.dataset.rerun}/rerun${btn.hasAttribute("data-acquire")?"?acquire=true":""}`, {method:"POST"}) }
   catch(err){ toast(err.message, true) }
@@ -1381,8 +1386,8 @@ function wireLive(){
         box.replaceWith(ta); ta.focus(); btn.textContent = "Save notes"; return;
       }
       if(act==="refresh"){ btn.disabled=true; await api(`/api/versions/${vid}/refresh`, {method:"POST"}); toast("Changelogs updated") }
-      if(act==="toggle"){ await api(`/api/versions/${vid}`, {method:"PATCH", body: JSON.stringify({published: !v.published})}) }
-      if(act==="delete"){ if(!confirm(`Delete ${v.version} and its .ipa file? This can't be undone.`)) return;
+      if(act==="toggle"){ await api(`/api/versions/${vid}`, {method:"PATCH", body: JSON.stringify({published: !v.published})}); toast(v.published ? "Hidden from the source. Existing download links still work." : "Published") }
+      if(act==="delete"){ if(!confirm(`Delete ${v.version} and its .ipa file from this server? Cached copies may remain. This can't be undone.`)) return;
         await api(`/api/versions/${vid}`, {method:"DELETE"}); toast("Deleted") }
     }catch(e){ toast(e.message,true) }
     refreshLive();

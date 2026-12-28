@@ -419,8 +419,7 @@ class AppStoreTests(unittest.TestCase):
         self.client.__exit__(None, None, None)
         store_mod.store.find_build(build["id"]).update(status="starting", run_id=None)
         self.client.__enter__()
-        self.until(build["id"], "queued")
-        time.sleep(0.05)
+        self.assertIn("didn't confirm", self.until(build["id"], "failed")["error"])
         self.assertEqual(len(self.sent), 1)
 
     def test_try_again_reuses_the_app_or_gets_a_new_one(self):
@@ -467,7 +466,8 @@ class AppStoreTests(unittest.TestCase):
             raise httpx.ReadTimeout("", request=request)
         self.dispatch = lost
         build = self.until(self.start(), "in_progress", "failed")
-        self.assertEqual((build["status"], build["run_id"], len(self.sent)), ("in_progress", 42, 1))
+        self.assertEqual((build["status"], build["run_id"], len(self.sent)), ("failed", None, 1))
+        self.assertIn("didn't confirm", build["error"])
 
     def test_refused_run_is_never_matched_to_another(self):
         self.dispatch = lambda r: httpx.Response(422, json={"message": "no such branch"})
@@ -477,43 +477,15 @@ class AppStoreTests(unittest.TestCase):
         self.dispatch = None
         self.until(self.call("POST", f"/api/builds/{build['id']}/rerun").json()["id"], "in_progress")
 
-    def test_two_builds_never_share_a_run(self):
+    def test_dispatch_without_run_details_does_not_adopt_another_run(self):
         self.dispatch = lambda r: httpx.Response(204)
-        both = [self.start("https://a.example/a.ipa"), self.start("https://a.example/a.ipa")]
-        self.runs = [{"id": n, "html_url": "u", "status": "queued"} for n in (42, 43)]
-        for _ in range(500):
-            ids = {store_mod.store.find_build(b)["run_id"] for b in both}
-            if None not in ids:
-                break
-            time.sleep(0.01)
-        self.assertEqual(ids, {42, 43})
-
-    def test_run_belongs_to_the_build_still_starting(self):
-        """A lost answer must not let one build take the run another is just being told about."""
-        def lost(request):
-            raise httpx.ReadTimeout("", request=request)
-        self.dispatch = lost
-        first = self.start()
-        self.until(first, "queued")
-        starting = {**store_mod.store.find_build(first), "id": "other", "status": "starting"}
-        store_mod.store.data["builds"].append(starting)
-        self.runs = [{"id": 42, "html_url": "u", "status": "queued"}]
-        time.sleep(0.05)
-        self.assertIsNone(store_mod.store.find_build(first)["run_id"])
-        starting.update(status="done", run_id=42)
-        time.sleep(0.05)
-        self.assertIsNone(store_mod.store.find_build(first)["run_id"])
-
-    def test_only_a_run_from_the_same_branch_and_time_matches(self):
-        self.dispatch = lambda r: httpx.Response(204)
-        build = self.start()
-        run = {"id": 42, "html_url": "u", "status": "queued", "head_branch": "main", "created_at": builds.now_iso()}
-        self.runs = [{**run, "id": 40, "head_branch": "other"}, {**run, "id": 41, "created_at": "2099-01-01T00:00:00Z"}]
-        time.sleep(0.05)
-        self.assertIsNone(store_mod.store.find_build(build)["run_id"])
-        self.assertEqual(self.call("POST", f"/api/builds/{build}/cancel").status_code, 400)
-        self.runs.append(run)
-        self.assertEqual(self.until(build, "in_progress")["run_id"], 42)
+        self.runs = [{"id": 42, "html_url": "u", "status": "queued", "head_branch": "main",
+                      "created_at": builds.now_iso()}]
+        build = self.until(self.start("https://a.example/a.ipa"), "failed")
+        self.assertIsNone(build["run_id"])
+        self.assertIn("didn't confirm", build["error"])
+        for action in ("retry", "cancel"):
+            self.assertEqual(self.call("POST", f"/api/builds/{build['id']}/{action}").status_code, 400)
 
     def test_unfinished_download_is_only_used_for_its_own_input(self):
         self.fake.state.mode = "locked"
@@ -536,26 +508,6 @@ class AppStoreTests(unittest.TestCase):
         state = self.client.get("/api/state").text
         self.assertNotIn("FETCHED", state)
         self.assertIn("UPLOADED", state)      # your own still works after the update
-
-    def test_runs_match_a_tag_and_builds_saved_without_a_branch(self):
-        self.dispatch = lambda r: httpx.Response(204)
-        config = store_mod.store.data["apps"]["com.example.tweak"]["build"]
-        run = {"html_url": "u", "status": "queued", "head_branch": "v1.0", "created_at": builds.now_iso()}
-        config["ref"] = "refs/tags/v1.0"
-        build = self.start()
-        self.until(build, "queued")
-        self.runs = [{**run, "id": 42}]
-        self.assertEqual(self.until(build, "in_progress")["run_id"], 42)
-        self.runs = []
-        build = self.start()
-        self.until(build, "queued")
-        del store_mod.store.find_build(build)["ref"]
-        self.runs = [{**run, "id": 43}]
-        for _ in range(500):
-            if store_mod.store.find_build(build)["run_id"]:
-                break
-            time.sleep(0.01)
-        self.assertEqual(store_mod.store.find_build(build)["run_id"], 43)
 
     def test_github_out_of_reach_says_so(self):
         def down(request):
@@ -589,11 +541,6 @@ class AppStoreTests(unittest.TestCase):
         build = self.start()
         self.fake.state.mode = "ready"
         self.assertEqual(self.until(build, "in_progress")["vault"], "unlocked")
-
-    def test_run_that_never_appears(self):
-        self.dispatch = lambda r: httpx.Response(204)
-        with patch.object(builds, "NO_RUN", builds.dt.timedelta(seconds=0.05)):
-            self.assertIn("never listed", self.until(self.start(), "failed")["error"])
 
     def test_crash_picks_the_same_download_up_again(self):
         self.fake = fake.make_app(delay=60)

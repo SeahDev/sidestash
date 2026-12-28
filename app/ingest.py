@@ -116,16 +116,17 @@ def published_name(app: dict, version: str, tweak_version: str, variant: str | N
     return "_".join(slug(p).replace("_", "-") for p in parts if p) + f"_{sha[:8]}.ipa"
 
 
-async def ingest(tmp_path: Path, original_name: str, custom_notes: str = "", origin: str = "upload") -> dict:
+async def ingest(tmp_path: Path, original_name: str, custom_notes: str = "", origin: str = "upload",
+                 *, metadata: dict | None = None) -> dict:
     """Publish an .ipa. The file at tmp_path is moved into place, or deleted if it can't be published."""
     try:
-        return await _publish(tmp_path, original_name, custom_notes, origin)
+        meta = metadata if metadata is not None else await asyncio.to_thread(inspect_ipa, tmp_path)
+        return await _publish(tmp_path, original_name, custom_notes, origin, meta)
     finally:
         tmp_path.unlink(missing_ok=True)
 
 
-async def _publish(tmp_path: Path, original_name: str, custom_notes: str, origin: str) -> dict:
-    meta = await asyncio.to_thread(inspect_ipa, tmp_path)
+async def _publish(tmp_path: Path, original_name: str, custom_notes: str, origin: str, meta: dict) -> dict:
     if not meta["bundleIdentifier"] or not meta["version"]:
         raise ValueError("The .ipa is missing a bundle ID or version in Info.plist.")
     sha = await asyncio.to_thread(sha256_file, tmp_path)
