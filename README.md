@@ -384,4 +384,6 @@ App Store downloads. Use a full volume backup for recovery.
 
 ## License
 
-This repository currently has no license granting reuse or redistribution.
+[MIT](LICENSE) for Sidestash's own code. It does not cover Apple's SF Pro and SF Mono
+font files in `app/static/fonts`, which remain under Apple's terms, or the
+third-party tools the App Store container downloads, which keep their own licenses.
